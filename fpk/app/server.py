@@ -1928,8 +1928,32 @@ def wh_collect(cfg, ctx=None):
         _fetch_fail(halt[0][0], ctx)
         return
     except urllib.error.HTTPError as exc:
-        if exc.code in (401, 403):
-            _fetch_fail("API 鉴权失败（HTTP %d），请检查 Wallhaven API Key" % exc.code, ctx)
+        if exc.code == 401:
+            _fetch_fail("API 鉴权失败（HTTP 401），请检查 Wallhaven API Key", ctx)
+        elif exc.code in (403, 429):
+            note("HTTP %d：可能被限流或临时拦截，冷却 30 秒后重试（请稍后再试）" % exc.code)
+            if ctx.wait(30):
+                setst(running=False, finished=time.time(), phase="cancelled", error="")
+                note("采集已停止")
+                return
+            try:
+                first = wh_search(1, cfg, ctx)
+                if not isinstance(first, dict) or not isinstance(first.get("data"), list):
+                    trip("API 返回结构异常（缺少 data 列表），请检查接口或 API Key")
+                    raise _FetchHalt()
+                last = int((first.get("meta") or {}).get("last_page") or 1)
+            except urllib.error.HTTPError as exc2:
+                if exc2.code == 401:
+                    _fetch_fail("API 鉴权失败（HTTP 401），请检查 Wallhaven API Key", ctx)
+                else:
+                    _fetch_fail("HTTP %d：访问被拒绝或触发限流，请稍后再试" % exc2.code, ctx)
+            except _FetchCancelled:
+                setst(running=False, finished=time.time(), phase="cancelled", error="")
+                note("采集已停止")
+            except _FetchHalt:
+                _fetch_fail(halt[0][0], ctx)
+            except Exception as exc2:
+                _fetch_fail("访问 wallhaven API 失败：%s" % exc2, ctx)
         else:
             _fetch_fail("访问 wallhaven API 失败：HTTP %d" % exc.code, ctx)
         return
@@ -2027,15 +2051,15 @@ def wh_collect(cfg, ctx=None):
             except _FetchHalt:
                 raise
             except urllib.error.HTTPError as exc:
-                if exc.code in (401, 403):
-                    trip("API 鉴权失败（HTTP %d），请检查 Wallhaven API Key" % exc.code)
+                if exc.code == 401:
+                    trip("API 鉴权失败（HTTP 401），请检查 Wallhaven API Key")
                     raise _FetchHalt()
-                if exc.code == 429:
+                if exc.code in (403, 429):
                     rate_limited += 1
-                    note("触发限流 429，冷却 30 秒（第 %d 次）" % rate_limited)
+                    note("HTTP %d：可能被限流或临时拦截，冷却 30 秒（第 %d 次）" % (exc.code, rate_limited))
                     if ctx.wait(30) or rate_limited >= G["max_429_streak"]:
                         if rate_limited >= G["max_429_streak"]:
-                            trip("连续 %d 次限流，自动停止" % rate_limited)
+                            trip("连续 %d 次被拒绝或限流，请稍后再试" % rate_limited)
                             raise _FetchHalt()
                         break
                     continue                   # keep next_page: retry same page
@@ -2087,11 +2111,11 @@ def wh_collect(cfg, ctx=None):
                     except _FetchCancelled:
                         raise
                     except urllib.error.HTTPError as exc:
-                        if exc.code in (401, 403):
-                            trip("API 鉴权失败（HTTP %d），请检查 Wallhaven API Key" % exc.code)
+                        if exc.code == 401:
+                            trip("API 鉴权失败（HTTP 401），请检查 Wallhaven API Key")
                             raise _FetchHalt()
-                        if exc.code == 429 and not ctx.wait(30):
-                            note("下载遇到 429，已等待 30 秒")
+                        if exc.code in (403, 429) and not ctx.wait(30):
+                            note("下载遇到 HTTP %d，可能限流或临时拦截，已等待 30 秒" % exc.code)
                         raise                    # 交给外层按下载失败计数
                     except (urllib.error.URLError, TimeoutError, socket.timeout) as exc:
                         net_err += 1
@@ -3243,13 +3267,18 @@ padding:18px 18px 16px;box-shadow:0 10px 30px rgba(0,0,0,.25)}
 html.theme-dark #pv .cfm .jnum{background:#21262d;border-color:#30363d;color:var(--ink)}
 /* 图片信息浮层：卡片贴底栏上方、半透明、三行信息居中 */
 #pv #pvInfoBox{align-items:flex-end;background:transparent;padding:0}
-#pv #pvInfoBox .cfmcard{background:rgba(255,255,255,.30);margin-bottom:76px;padding:12px 16px;max-width:230px}
+/* 底边距由状态类给出：窗口预览 / 电脑全屏(底栏 81px) 分开，避免与底栏重叠 */
+#pv #pvInfoBox .cfmcard{background:rgba(255,255,255,.30);padding:12px 16px;max-width:230px}
+#pv:not(.full) #pvInfoBox .cfmcard{margin-bottom:76px}
+#pv.full #pvInfoBox .cfmcard{margin-bottom:96px}
 #pv #pvInfoBox .cfmd{text-align:center;font-size:13px;line-height:1.45;color:#fff}
 html.theme-dark #pv #pvInfoBox .cfmcard{background:rgba(22,27,34,.55)}
 /* 手机端图片信息卡片：宽、高各再减 10% */
 @media(max-width:900px){
  #pv #pvInfoBox .cfmcard{max-width:166px;padding:8px 13px}
  #pv #pvInfoBox .cfmd{font-size:12px;line-height:1.28}
+ /* 旋转态浮层整张跟着转：底边距清空，卡片才能贴到旋转后的图片底边 */
+ #pv.rot90 #pvInfoBox .cfmcard,#pv.rot270 #pvInfoBox .cfmcard{margin-bottom:0}
 }
 /* 全屏看图：铺满整个 WebView/iframe，不依赖浏览器 Fullscreen API（iframe 内常被拦截） */
 #pv.full{padding:0;background:#f5f7fa}
@@ -4050,9 +4079,13 @@ function pvInfoOpen(){
   var box=document.getElementById('pvInfoBox'),body=document.getElementById('pvInfoBody');
   if(!box||!body||!pvEl)return;
   body.textContent='读取中…';box.style.display='flex';pvInfoShownAt=Date.now();
-  /* 卡片底边与左下角图片ID角标底边对齐（窗口/全屏角标偏移不同，按实测位置算） */
-  var card=box.querySelector('.cfmcard'),badge=document.getElementById('pvId');
-  if(card&&badge&&!pvRot&&badge.getBoundingClientRect().height>0){
+  /* 先清除上次留下的 inline 底边距：旋转/全屏状态由 CSS 状态类控制，
+     若沿用旧值会把卡片顶到图片顶边或与底栏重叠（下午修好后的问题根因）。 */
+  var card=box.querySelector('.cfmcard');
+  if(card)card.style.marginBottom='';
+  /* 仅非旋转的窗口预览：按左下角图片ID角标实测底边对齐（全屏底栏高，交给 CSS 的 96px） */
+  var badge=document.getElementById('pvId');
+  if(card&&badge&&!pvRot&&!pvEl.classList.contains('full')&&badge.getBoundingClientRect().height>0){
     var bb=box.getBoundingClientRect(),gb=badge.getBoundingClientRect();
     card.style.marginBottom=Math.max(0,Math.round(bb.bottom-gb.bottom))+'px';
   }
@@ -4144,10 +4177,16 @@ function loadImgFresh(){
 }
 
 function pvRotate(dir){
-  /* 统一逻辑：点本方向进入该旋转态，可从另一方向直接切换，再点同一个还原。
-     旧版用 innerWidth>900 区分桌面累加：手机横持被误判成桌面，左转270后点右转
-     (270+90)%360=0，右转实际还原成未旋转，手势走错分支。 */
-  pvRot=(pvRot===dir)?0:dir;
+  /* 电脑/手机分开：判定与 pvApplyRot/pvSyncRotIcons 一致，用 min-width:901px 媒体查询
+     （不再用 innerWidth>900，手机横持宽度>900 会被误判成桌面）。
+     电脑端：每次累加±90°（dir=90/270，270 即 -90°），可连续转到 180/270 再回 0。
+     手机端：三态——点本方向进入该旋转态，再点一次还原；可从另一方向直接切换。 */
+  var desktop=window.matchMedia&&window.matchMedia('(min-width:901px)').matches;
+  if(desktop){
+    pvRot=(pvRot+dir)%360;
+  }else{
+    pvRot=(pvRot===dir)?0:dir;
+  }
   pvApplyRot();
 }
 /* 全屏看图：切换弹层铺满视口；按钮图标在「展开/收起」间切换 */
