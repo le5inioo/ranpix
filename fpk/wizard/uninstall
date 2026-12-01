@@ -1,0 +1,29 @@
+[
+  {
+    "stepTitle": "卸载 RanPix",
+    "items": [
+      {
+        "type": "radio",
+        "field": "wizard_uninstall_data",
+        "label": "保留或删除应用数据",
+        "initValue": "keep",
+        "options": [
+          {
+            "label": "仅卸载，保留配置和数据（推荐，重装后可继续使用）",
+            "value": "keep"
+          },
+          {
+            "label": "删除配置和数据（端口、任务、黑名单、顺序图 token 等，不可恢复）",
+            "value": "delete"
+          }
+        ],
+        "rules": [
+          {
+            "required": true,
+            "message": "请选择保留或删除应用数据"
+          }
+        ]
+      }
+    ]
+  }
+]

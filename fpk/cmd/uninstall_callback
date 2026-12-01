@@ -1,7 +1,20 @@
 #!/bin/bash
-# Only clean runtime state. Image folders and user data are never deleted.
+# 卸载收尾：按 wizard/uninstall 的选择决定是否清理应用配置；图片库永不删除。
+# 向导字段 wizard_uninstall_data 由 fnOS 作为同名环境变量传入：keep=保留（默认），delete=删除配置。
 export PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
 APP="ranpix"
 VAR="${TRIM_PKGVAR:-/var/apps/$APP/var}"
+ETC="${TRIM_PKGETC:-/var/apps/$APP/etc}"
+
+# 运行时状态始终清理
 rm -f "$VAR/server.pid"
+
+# 用户显式选择「删除配置」时才清理配置目录；图片根目录与 imageid.list.txt 不受影响
+if [ "${wizard_uninstall_data:-keep}" = "delete" ]; then
+  for name in config.json tasks.json fetch.json blacklist.json seq_cursor.json seq_token_meta.json upload_hashes.json; do
+    rm -f "$ETC/$name"
+  done
+  # 历史索引备份目录（早期迁移遗留）一并清理
+  find "$ETC" -maxdepth 1 -type d -name 'downloaded_*_backup_*' -exec rm -rf {} + 2>/dev/null
+fi
 exit 0

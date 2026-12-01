@@ -3,10 +3,6 @@
     "stepTitle": "欢迎安装 RanPix",
     "items": [
       {
-        "type": "tips",
-        "helpText": "RanPix 是原生运行的随机图片 API 应用。图片根目录下每个一级子文件夹自动成为一个独立接口；2.0 新增 Wallhaven 壁纸采集（多任务定时、顺序下载、黑名单）与图片压缩任务，均可在管理页配置。抓取/压缩后的图片写入图库子文件夹后自动成为新接口。"
-      },
-      {
         "type": "text",
         "field": "RANPIX_PORT",
         "label": "服务端口",

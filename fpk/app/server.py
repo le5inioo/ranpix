@@ -41,7 +41,7 @@ from urllib.parse import parse_qs, quote, unquote, urlencode, urlparse
 
 APPNAME = "ranpix"
 APP_TITLE = "RanPix"
-VERSION = "2.2.0"
+VERSION = "2.3.0"
 DEFAULT_PORT = 18580
 GATEWAY_PREFIX = "/app/ranpix"
 SOCKET_NAME = "ranpix.sock"
@@ -218,6 +218,109 @@ def save_config(cfg):
         pass
 
 
+# Per-device, per-category sequence cursors for the stream API. Visiting
+# /<cat>?order=seq&t=<token> returns the next image in download order (mtime
+# desc) and advances THAT token's cursor, so each device/rotator has its own
+# independent progress. Stored in ETC_DIR so it survives restarts and updates.
+# Shape: {token: {category: next_index}}; token "__default__" is the legacy
+# no-token fallback so old copied URLs keep working.
+SEQ_PATH = os.path.join(ETC_DIR, "seq_cursor.json")
+SEQ_META_PATH = os.path.join(ETC_DIR, "seq_token_meta.json")
+SEQ_TTL_DAYS = 30
+SEQ_FIRST_USE_TTL_H = 48   # 新链接生成后 48 小时内未使用即失效
+SEQ_DEFAULT = "__default__"
+SAFE_SEQ_TOKEN = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
+_seq_lock = threading.Lock()
+
+
+def load_seq_cursors():
+    try:
+        with open(SEQ_PATH, "r", encoding="utf-8") as fh:
+            data = json.load(fh)
+        if isinstance(data, dict):
+            out = {}
+            for k, v in data.items():
+                if isinstance(v, dict):
+                    out[str(k)] = {str(c): max(0, int(i)) for c, i in v.items()
+                                   if isinstance(i, (int, float))}
+                else:
+                    # migrate legacy flat {category: index} -> __default__
+                    legacy = out.setdefault(SEQ_DEFAULT, {})
+                    try:
+                        legacy[str(k)] = max(0, int(v))
+                    except (ValueError, TypeError):
+                        pass
+            return out
+    except (OSError, ValueError):
+        pass
+    return {}
+
+
+def save_seq_cursors(cursors):
+    tmp = SEQ_PATH + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as fh:
+        json.dump(cursors, fh, ensure_ascii=False, indent=2)
+    os.replace(tmp, SEQ_PATH)
+    try:
+        os.chmod(SEQ_PATH, 0o666)
+    except OSError:
+        pass
+
+
+def load_seq_meta():
+    """每个 token 的最后活动时间 {token: unix_ts}，与游标分开存储。"""
+    try:
+        with open(SEQ_META_PATH, "r", encoding="utf-8") as fh:
+            data = json.load(fh)
+        if isinstance(data, dict):
+            return {str(k): float(v) for k, v in data.items()
+                    if isinstance(v, (int, float))}
+    except (OSError, ValueError):
+        pass
+    return {}
+
+
+def save_seq_meta(meta):
+    tmp = SEQ_META_PATH + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as fh:
+        json.dump(meta, fh, ensure_ascii=False, indent=2)
+    os.replace(tmp, SEQ_META_PATH)
+    try:
+        os.chmod(SEQ_META_PATH, 0o666)
+    except OSError:
+        pass
+
+
+def purge_stale_seq_tokens(cursors, meta, now):
+    """历史 token 补记活动时间；撤销连续 SEQ_TTL_DAYS 天未活动的 token。
+    返回被撤销的 token 列表。调用方负责持久化两个字典。"""
+    for t in cursors:
+        if t not in meta:
+            meta[t] = now
+    cutoff = now - SEQ_TTL_DAYS * 86400
+    stale = [t for t, ts in meta.items() if ts < cutoff]
+    for t in stale:
+        cursors.pop(t, None)
+        meta.pop(t, None)
+    return stale
+
+
+def seq_token_created(tok):
+    """从 tok<base36(ms)><random> 解析链接生成时间；异常格式返回 None（不限制）。"""
+    if not tok.startswith("tok") or len(tok) < 11:
+        return None
+    part = tok[3:11]          # 当前纪元下 Date.now().toString(36) 恒为 8 位
+    try:
+        ms = int(part, 36)
+    except ValueError:
+        return None
+    ts = ms / 1000.0
+    # 只接受 2000 年之后、且不晚于当前时间一天的合理值，避免误伤自定义 token
+    if ts < 946684800 or ts > time.time() + 86400:
+        return None
+    return ts
+
+
 # Global deletion blacklist. A wallhaven ID added here is skipped by every
 # collection task, regardless of category; the file lives beside config.json
 # in ETC_DIR so it survives app updates and is shared across all tasks.
@@ -225,10 +328,32 @@ BLACKLIST_PATH = os.path.join(ETC_DIR, "blacklist.json")
 _blacklist_lock = threading.RLock()
 
 
+# 每个目录的图片 ID 索引文件名。旧名 downloaded.txt / imageid.list 首次访问时自动迁移。
+IMAGE_ID_LIST = "imageid.list.txt"
+_LEGACY_ID_LISTS = ("downloaded.txt", "imageid.list")
+
+
+def imageid_list_path(folder):
+    """返回 folder 的图片 ID 索引路径；旧名文件存在且新文件不存在时原子改名
+    迁移（downloaded.txt / imageid.list → imageid.list.txt），已有 ID 记录零丢失。
+    改名失败则回退读旧文件。"""
+    new = os.path.join(folder, IMAGE_ID_LIST)
+    if not os.path.exists(new):
+        for legacy in _LEGACY_ID_LISTS:
+            old = os.path.join(folder, legacy)
+            if os.path.exists(old):
+                try:
+                    os.replace(old, new)
+                except OSError:
+                    return old
+                break
+    return new
+
+
 def image_wid(path):
     """Return the wallhaven id from a stored filename.
 
-    Collected files are named wallhaven-<id>.<ext> and downloaded.txt stores
+    Collected files are named wallhaven-<id>.<ext> and imageid.list.txt stores
     the bare <id>; both match the API item's `id` used by the collector.
     """
     stem = os.path.splitext(os.path.basename(path))[0]
@@ -277,16 +402,16 @@ def add_blacklist(wid):
 
 
 def add_downloaded_records(folder, wids):
-    """把采集图 ID 登记到指定目录的 downloaded.txt（幂等、去重、大小写不敏感）。
+    """把采集图 ID 登记到指定目录的 imageid.list.txt（幂等、去重、大小写不敏感）。
 
-    downloaded.txt 的语义 = 所在文件夹的图片索引：压缩备份把采集图复制进备份
+    imageid.list.txt 的语义 = 所在文件夹的图片索引：压缩备份把采集图复制进备份
     目录时，必须同步把 ID 写进该目录自己的索引，保持索引与文件一致。
     自传图取不到 ID，不写。Returns 实际新增的记录条数。
     """
     ids = {str(w).strip().lower() for w in wids if str(w or "").strip()}
     if not ids:
         return 0
-    state = os.path.join(folder, "downloaded.txt")
+    state = imageid_list_path(folder)
     try:
         with open(state, "r", encoding="utf-8") as fh:
             lines = fh.readlines()
@@ -314,9 +439,9 @@ def add_downloaded_records(folder, wids):
 
 
 def remove_downloaded_records(wids):
-    """从所有分类（含压缩备份目录）的 downloaded.txt 中批量移除采集图 ID。
+    """从所有分类（含压缩备份目录）的 imageid.list.txt 中批量移除采集图 ID。
 
-    downloaded.txt 的语义 = 所在文件夹的当前图片名单：删图/补拉黑后必须同步
+    imageid.list.txt 的语义 = 所在文件夹的当前图片名单：删图/补拉黑后必须同步
     移除对应记录，避免「有记录无文件」的历史噪音。自传图无 ID，不受影响。
     Returns 实际移除的记录条数。
     """
@@ -332,7 +457,7 @@ def remove_downloaded_records(wids):
         if folder and folder not in folders:
             folders.append(folder)
     for folder in folders:
-        state = os.path.join(folder, "downloaded.txt")
+        state = imageid_list_path(folder)
         try:
             with open(state, "r", encoding="utf-8") as fh:
                 lines = fh.readlines()
@@ -353,6 +478,52 @@ def remove_downloaded_records(wids):
             except OSError:
                 pass
     return removed
+
+
+def remove_downloaded_records_in(folder, wids):
+    """仅从指定文件夹的 imageid.list.txt 移除 ID（移动同步用，不动其他目录）。"""
+    ids = {str(w).strip().lower() for w in wids if str(w or "").strip()}
+    if not ids:
+        return 0
+    state = imageid_list_path(folder)
+    try:
+        with open(state, "r", encoding="utf-8") as fh:
+            lines = fh.readlines()
+    except OSError:
+        return 0
+    keep = [ln for ln in lines if ln.strip().lower() not in ids]
+    if len(keep) == len(lines):
+        return 0
+    tmp = state + ".tmp"
+    try:
+        with open(tmp, "w", encoding="utf-8") as fh:
+            fh.writelines(keep)
+        os.replace(tmp, state)
+        return len(lines) - len(keep)
+    except OSError:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        return 0
+
+
+def sync_move_records(moves):
+    """跨分类移动的记录同步：源分类删记录、目标分类加记录，不拉黑。
+
+    moves = [(wid, [源分类, ...], 目标分类), ...]，来自 per_category_missing。
+    这样文件管理器移动图片后，imageid.list.txt 会跟着文件走，既不会误拉黑，
+    也不会让采集任务把「已移动」的图当成新图重复下载。
+    """
+    root = load_config()["image_root"]
+    changed = 0
+    for wid, sources, dst in moves:
+        for src in sources:
+            src_folder = os.path.join(root, src) if src else root
+            changed += remove_downloaded_records_in(src_folder, [wid])
+        dst_folder = os.path.join(root, dst) if dst else root
+        changed += add_downloaded_records(dst_folder, [wid])
+    return changed
 
 
 # 自传图指纹墓碑：独立文件，绝不与采集图 ID 黑名单混用。
@@ -409,59 +580,114 @@ def add_upload_hash(path):
     return digest, is_new
 
 
+def per_category_missing(cats=None, root=None):
+    """按分类判定「有记录无文件」，并区分外部删除与跨目录移动。
+
+    imageid.list.txt 记录属于具体分类目录，判定按「记录所在分类」进行：某分类有
+    记录但该分类已无对应采集图 = 待处理。再区分两种情况：
+
+      * 跨目录移动：该 ID 出现在另一个「有文件但没有该 ID 记录」的分类。文件
+        管理器移动不会改 imageid.list.txt，所以源分类残留记录、目标分类缺记录。
+        -> 判为移动，同步记录（源删、目标加），不拉黑、不清文件。
+      * 外部删除：现存副本都在「有记录」的分类里（如 Dailyup↔Wallhaven 压缩备
+        份，两目录记录都齐全）。删了 Dailyup 的图但 Wallhaven 副本还在 -> 判为
+        删除，拉黑并由魔术师全局清副本。
+
+    Returns (missing_set, detail, scanned_total, moves)：
+      missing_set = 判为外部删除的 ID 合集（要拉黑）
+      detail = {分类名: [该分类缺失且判为删除的 ID, ...]}
+      scanned_total = 扫描过的记录总数（日志用）
+      moves = [(wid, [源分类, ...], 目标分类), ...] 判为移动、待同步记录
+    """
+    cfg = load_config()
+    if root is None:
+        root = cfg["image_root"]
+    if cats is None:
+        cats = categories()
+    # 第一遍：每个分类的下载记录集合、现存采集图 ID 集合
+    recorded_by = {}
+    present_by = {}
+    scanned = 0
+    for name in cats:
+        folder = os.path.join(root, name) if name else root
+        try:
+            with open(imageid_list_path(folder), "r",
+                      encoding="utf-8") as fh:
+                recorded = {line.strip().lower() for line in fh if line.strip()}
+        except OSError:
+            recorded = set()
+        if recorded:
+            scanned += len(recorded)
+        recorded_by[name] = recorded
+        pset = set()
+        for p in cats[name]:
+            wid = image_wid(p)
+            if wid:
+                pset.add(wid)
+        present_by[name] = pset
+
+    # 第二遍：按 wid 聚合「有记录无文件」的分类
+    cand = {}
+    for name in cats:
+        for wid in recorded_by[name] - present_by[name]:
+            cand.setdefault(wid, []).append(name)
+
+    missing = set()
+    detail = {}
+    moves = []
+    for wid, sources in cand.items():
+        # 移动目标 = 有该文件、但没有该 ID 记录的分类（记录没跟上文件）
+        dst = None
+        for other in cats:
+            if wid in present_by[other] and wid not in recorded_by[other]:
+                dst = other
+                break
+        if dst is not None:
+            moves.append((wid, sources, dst))
+        else:
+            missing.add(wid)
+            for name in sources:
+                detail.setdefault(name, []).append(wid)
+    for name in detail:
+        detail[name].sort()
+    return missing, detail, scanned, moves
+
+
 def sweep_missing_blacklist():
-    """Magic sweep: blacklist IDs whose image was deleted outside RanPix.
+    """补拉黑：把「分类有记录但文件已不在」的 ID 写入全局黑名单。
 
-    When the user removes a collected file via the file manager (or any other
-    means), the ID is still listed in that category's downloaded.txt. On the
-    next collection run that ID would be skipped only for that one folder;
-    this sweep records it in the GLOBAL blacklist so every task skips it.
-
-    Collected files are named wallhaven-<id>.<ext> and downloaded.txt holds
-    the bare <id>. Any recorded ID with no surviving matching file is treated
-    as manually deleted. Returns (ok, payload).
+    用户在文件管理器删图后该分类里图没了、记录还在；按分类判定（见
+    per_category_missing）才能识别，即便压缩备份目录还有同 ID 副本。拉黑后由
+    魔术师全局清掉所有副本。任务在单线程 worker 串行执行，且此处早于
+    wh_collect 的清空目录逻辑，不会把正在下载的图误判为已删除。Returns (ok, payload).
     """
     _cache["ts"] = 0.0                  # force rescan to see external deletions
     cfg = load_config()
-    root = cfg["image_root"]
     cats = categories()
-    # 全局判定：只要任一分类目录还有同 ID 文件，就不算「外部删除」。
-    # 用全局索引而非「当前分类的 paths」，避免把用户用文件管理器移动到别的
-    # 分类的采集图误判成已删除 -> 误拉黑 -> 又被全局清理删掉原件。
-    # 注意只看分类（tag != None）：压缩备份目录里的副本是待清理对象，不能
-    # 当作原件仍存在的证据，否则外部删掉的图会永远留在备份目录无法收敛。
-    global_present = set()
-    for _wid, entries in wid_index().items():
-        if any(tag is not None for _p, tag in entries):
-            global_present.add(_wid)
-    scanned = 0
-    missing = set()
-    for name, paths in cats.items():
-        folder = os.path.join(root, name) if name else root
-        state = os.path.join(folder, "downloaded.txt")
-        try:
-            with open(state, "r", encoding="utf-8") as fh:
-                recorded = {line.strip().lower() for line in fh if line.strip()}
-        except OSError:
-            continue
-        if not recorded:
-            continue
-        scanned += len(recorded)
-        missing |= (recorded - global_present)
+    missing, detail, scanned, moves = per_category_missing(cats, cfg["image_root"])
 
     added = 0
     for wid in sorted(missing):
         if add_blacklist(wid):
             added += 1
-    # 同步移除失效记录：downloaded.txt = 当前存在的图片名单，文件不在了记录也删。
+    # 同步移除失效记录：imageid.list.txt = 当前存在的图片名单，文件不在了记录也删。
     # 已拉黑但残留的旧记录同样清掉，避免历史噪音一直挂在体检里。
     records_removed = remove_downloaded_records(missing)
-    log("magic sweep: %d recorded IDs, %d missing, %d newly blacklisted, "
-        "%d stale records removed"
-        % (scanned, len(missing), added, records_removed))
+    # 跨目录移动：记录跟着文件走（源删、目标加），绝不拉黑、不删文件。
+    move_records = sync_move_records(moves)
+    if moves or missing:
+        _cache["ts"] = 0.0
+    log("magic sweep: %d recorded IDs, %d missing by-category (%s), "
+        "%d newly blacklisted, %d stale records removed, %d moves synced"
+        % (scanned, len(missing),
+           {k: len(v) for k, v in detail.items()}, added, records_removed,
+           len(moves)))
     return True, {"ok": True, "scanned": scanned, "missing": len(missing),
                   "added": added, "records_removed": records_removed,
-                  "total": len(load_blacklist())}
+                  "moves": len(moves), "move_records": move_records,
+                  "total": len(load_blacklist()),
+                  "detail": {k: v[:20] for k, v in detail.items()},
+                  "move_detail": [(w, s, d) for w, s, d in moves[:20]]}
 
 
 def consistency_check():
@@ -469,8 +695,8 @@ def consistency_check():
 
     Returns:
       in_blacklist_with_file: 已进黑名单但分类里仍有文件的 ID（等待魔术师清理）
-      recorded_no_file: downloaded.txt 有记录但所有分类都无文件的 ID（sweep 会补拉黑并清理记录）
-      file_no_record: 分类里有采集图但没有任何 downloaded.txt 记录该 ID
+      recorded_no_file: imageid.list.txt 有记录但所有分类都无文件的 ID（sweep 会补拉黑并清理记录）
+      file_no_record: 分类里有采集图但没有任何 imageid.list.txt 记录该 ID
       blacklist_total / recorded_total / collected_files: 规模参考
     """
     cfg = load_config()
@@ -487,19 +713,23 @@ def consistency_check():
                 files_by_wid.setdefault(wid, []).append(p)
     present = set(files_by_wid)
 
-    # 所有分类 downloaded.txt 的记录合集
+    # 所有分类 imageid.list.txt 的记录合集
     recorded = set()
     for name in cats:
         folder = os.path.join(root, name) if name else root
         try:
-            with open(os.path.join(folder, "downloaded.txt"), "r",
+            with open(imageid_list_path(folder), "r",
                       encoding="utf-8") as fh:
                 recorded.update(line.strip().lower() for line in fh if line.strip())
         except OSError:
             pass
 
     in_blacklist_with_file = sorted(blacklist & present)
-    recorded_no_file = sorted(recorded - present)
+    # recorded_no_file 与魔术师同一口径：按分类判定「有记录无文件」（见
+    # per_category_missing）。不能用全局并集 recorded - present，否则删了某分类
+    # 的图、备份目录还有副本时会误报正常。
+    missing_set, missing_detail, _, moves = per_category_missing(cats, root)
+    recorded_no_file = sorted(missing_set)   # 只含判为删除的，跨目录移动不计入
     file_no_record = sorted(present - recorded)
 
     # 备份目录里黑名单命中的 ID（魔术师全局清理的另一处目标）
@@ -522,6 +752,11 @@ def consistency_check():
             "recorded_no_file": recorded_no_file[:8],
             "file_no_record": file_no_record[:8],
         },
+        "missing_by_category": {
+            k: v[:20] for k, v in missing_detail.items()
+        },
+        "moves_pending": len(moves),          # 只读不修；魔术师/采集前 sweep 会同步这些移动记录
+        "move_detail": [(w, s, d) for w, s, d in moves[:20]],
     }
 
 
@@ -685,6 +920,20 @@ def all_image_paths():
     return out
 
 
+def gallery_wids(skip_dir=None):
+    """所有图库（各分类 + 压缩备份目录）里现存的采集图 ID 集合。
+    skip_dir 下的图片不计入——压缩源若本身是分类，避免每张图自我命中。"""
+    ids = set()
+    skip = os.path.abspath(skip_dir) if skip_dir else None
+    for p, _tag in all_image_paths():
+        if skip and os.path.abspath(p).startswith(skip + os.sep):
+            continue
+        wid = image_wid(p)
+        if wid:
+            ids.add(wid)
+    return ids
+
+
 def purge_hash_everywhere(target_digest, canonical=None, skip=None):
     """删除所有目录里内容与 target_digest 相同的自传图（不含采集图、不含 skip 路径）。
 
@@ -791,6 +1040,200 @@ def _mtime_of(p):
         return 0.0
 
 
+def _ffmpeg_rotate_file(path, degrees):
+    """Physically rotate one image in place via ffmpeg, atomically.
+
+    Writes to a temp file in the same directory, then os.replace() over the
+    original so a failure never leaves a half-written image. Deliberately
+    lets mtime become "now": fnOS file manager keys its thumbnail cache on
+    mtime, so a changed mtime forces it to regenerate the thumbnail in the
+    new orientation. Returns (ok, error_or_None).
+    """
+    vf = {90: "transpose=1", 180: "hflip,vflip", 270: "transpose=2"}.get(degrees)
+    if not vf:
+        return False, "不支持的旋转角度"
+    ffmpeg = shutil.which("ffmpeg") or "/usr/bin/ffmpeg"
+    if not os.path.isfile(ffmpeg):
+        return False, "服务器缺少 ffmpeg，无法旋转"
+    try:
+        st = os.stat(path)
+    except OSError as exc:
+        return False, "读取文件失败：%s" % exc
+    ext = os.path.splitext(path)[1] or ".jpg"
+    tmp = path + ".rot_tmp" + ext
+    # ffmpeg 默认按 EXIF orientation 自动转正（与浏览器显示的方向一致），
+    # 所以这里再 -vf 旋转的角度正好叠加在用户看到的方向上；
+    # -map_metadata -1: 转正+旋转已烘进像素，清掉旧 orientation 避免看图软件二次旋转；
+    # -q:v 2 仅在 JPEG 下生效，保证重编码画质。
+    cmd = [ffmpeg, "-y", "-loglevel", "error", "-i", path,
+           "-vf", vf, "-map_metadata", "-1", "-q:v", "2", tmp]
+    try:
+        proc = subprocess.run(cmd, stdout=subprocess.PIPE,
+                              stderr=subprocess.PIPE, timeout=60)
+    except (OSError, subprocess.SubprocessError) as exc:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        return False, "旋转命令执行失败：%s" % exc
+    if proc.returncode != 0 or not os.path.isfile(tmp) or os.path.getsize(tmp) == 0:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        err = proc.stderr.decode("utf-8", "replace").strip()[:200]
+        return False, "旋转失败：%s" % (err or "ffmpeg 退出码 %s" % proc.returncode)
+    try:
+        os.chmod(tmp, st.st_mode)
+        os.replace(tmp, path)
+        # NOTE: do NOT restore mtime. fnOS file manager only regenerates a
+        # thumbnail when the source mtime changes; restoring it leaves the
+        # old-orientation thumbnail cached forever.
+    except OSError as exc:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        return False, "写回文件失败：%s" % exc
+    return True, None
+
+
+def rotate_preview_image(category, index, degrees):
+    """Rotate the image shown at `index` (mtime-desc order) physically on disk.
+
+    Mirrors delete_preview_image() lookup so the rotated file is exactly what
+    the preview shows. Collected images (with a wallhaven ID) are rotated in
+    every category/backup copy. Returns (ok, payload).
+    """
+    if degrees not in (90, 180, 270):
+        return False, "无效的旋转角度"
+    cats = categories()
+    canonical, _amb = resolve_category(category, cats)
+    if canonical is None or not cats.get(canonical):
+        return False, "分类不存在或无图片"
+    ordered = sorted(cats[canonical], key=lambda p: (_mtime_of(p), p), reverse=True)
+    if not ordered:
+        return False, "分类无图片"
+    target = ordered[index % len(ordered)]
+    wid = image_wid(target)
+    name = os.path.basename(target)
+
+    # 目标清单：采集图按 wid 联动所有副本（含备份目录）；自传图只转当前这一张
+    targets = [(target, canonical)]
+    if wid:
+        seen = {os.path.abspath(target)}
+        for p, tag in wid_index().get(wid, []):
+            ap = os.path.abspath(p)
+            if ap in seen or not os.path.isfile(p):
+                continue
+            seen.add(ap)
+            targets.append((p, tag))
+
+    ok_n = 0
+    failed = []
+    for p, _tag in targets:
+        ok, err = _ffmpeg_rotate_file(p, degrees)
+        if ok:
+            ok_n += 1
+        else:
+            failed.append("%s: %s" % (os.path.basename(p), err))
+    new_index = None
+    if ok_n:
+        _cache["ts"] = 0.0                  # refresh gallery scan so caches match
+        # mtime now changed -> the image moves in the mtime-desc preview order.
+        # Return its new index so the frontend can keep showing the same image.
+        cats2 = categories()
+        canon2, _amb2 = resolve_category(category, cats2)
+        if canon2 and cats2.get(canon2):
+            ordered2 = sorted(cats2[canon2], key=lambda p: (_mtime_of(p), p), reverse=True)
+            for idx2, p2 in enumerate(ordered2):
+                if os.path.abspath(p2) == os.path.abspath(target):
+                    new_index = idx2
+                    break
+    log("rotated image: %s by %d deg (wid=%s, %d/%d copies ok, %d failed)"
+        % (target, degrees, wid or "n/a", ok_n, len(targets), len(failed)))
+    payload = {"ok": ok_n > 0, "rotated": ok_n, "total": len(targets),
+               "failed": failed, "wid": wid, "name": name, "degrees": degrees,
+               "new_index": new_index}
+    if not ok_n:
+        payload["error"] = failed[0] if failed else "旋转失败"
+        return False, payload
+    return True, payload
+
+
+def move_preview_image(category, index, target):
+    """Move the image at `index` (mtime-desc order) into another category folder.
+
+    App-internal deterministic move (scheme B): the file is moved and its
+    imageid.list.txt record is moved with it (source removed, target added),
+    so consistency checks never mistake it for a deletion. Only the single
+    previewed file is moved; other copies/backups stay where they are.
+    Returns (ok, payload).
+    """
+    cats = categories()
+    canonical, _amb = resolve_category(category, cats)
+    if canonical is None or not cats.get(canonical):
+        return False, {"error": "源分类不存在或无图片"}
+    dst_canonical, _amb2 = resolve_category(target, cats)
+    if dst_canonical is None:
+        return False, {"error": "目标分类不存在"}
+    if dst_canonical == canonical:
+        return False, {"error": "源分类和目标分类相同"}
+    ordered = sorted(cats[canonical], key=lambda p: (_mtime_of(p), p), reverse=True)
+    if not ordered:
+        return False, {"error": "分类无图片"}
+    idx = index % len(ordered)              # preview wraps around at the end
+    src = ordered[idx]
+    name = os.path.basename(src)
+    wid = image_wid(src)
+
+    root = load_config()["image_root"]
+    src_folder = os.path.join(root, canonical) if canonical else root
+    dst_folder = os.path.join(root, dst_canonical) if dst_canonical else root
+    dst = os.path.join(dst_folder, name)
+    if os.path.abspath(src) == os.path.abspath(dst):
+        return False, {"error": "源文件和目标文件相同"}
+    if not os.path.isdir(dst_folder):
+        try:
+            os.makedirs(dst_folder)
+        except OSError as exc:
+            return False, {"error": "目标目录不可创建：%s" % exc}
+    if os.path.exists(dst):
+        return False, {"error": "目标目录已存在同名文件，未覆盖"}
+
+    # 先移动文件（os.replace 在同分区内是原子的），再同步记录。
+    # 只有采集图有 imageid.list.txt 记录；自传图不写记录，移动后无记录可同步。
+    try:
+        os.replace(src, dst)
+    except OSError as exc:
+        return False, {"error": "移动文件失败：%s" % exc}
+    try:
+        os.utime(dst, None)                  # 让飞牛缩略图缓存按 mtime 失效重生成
+    except OSError:
+        pass
+    rec_added = rec_removed = 0
+    if wid:
+        rec_removed = remove_downloaded_records_in(src_folder, [wid])
+        rec_added = add_downloaded_records(dst_folder, [wid])
+    _cache["ts"] = 0.0                      # refresh gallery scan immediately
+    log("moved image: %s -> %s (wid=%s, records -%d/+%d)"
+        % (src, dst, wid or "n/a", rec_removed, rec_added))
+
+    # 源文件被移走后，原分类少一张。返回新的预览下标，避免显示错位。
+    cats2 = categories()
+    canon2, _amb3 = resolve_category(category, cats2)
+    ordered2 = (sorted(cats2[canon2], key=lambda p: (_mtime_of(p), p), reverse=True)
+                if canon2 and cats2.get(canon2) else [])
+    total = len(ordered2)
+    new_index = idx if ordered2 else 0
+    if new_index >= total:
+        new_index = max(0, total - 1)
+    return True, {"ok": True, "moved": name, "wid": wid,
+                  "from": canonical, "to": dst_canonical,
+                  "new_index": new_index, "total": total,
+                  "records_removed": rec_removed, "records_added": rec_added}
+
+
 def preview_image_label(category, index):
     """左下角角标文案：采集图显示 wallhaven ID，自传图显示文件名前 6 个字符。
 
@@ -808,6 +1251,34 @@ def preview_image_label(category, index):
     if wid:
         return wid
     return os.path.basename(target)[:6]
+
+
+def preview_image_info(category, index):
+    """当前预览图的文件名、真实分辨率与体积，供「图片信息」浮窗展示。
+    排序严格镜像 route() 的 order=recent&i=N，与 label 保持同一张。
+    分辨率取文件物理像素（旋转写盘后即为正确方向），用系统 ffprobe。
+    """
+    cats = categories()
+    canonical, _amb = resolve_category(category, cats)
+    if canonical is None or not cats.get(canonical):
+        return {"ok": False}
+    ordered = sorted(cats[canonical], key=lambda p: (_mtime_of(p), p), reverse=True)
+    if not ordered:
+        return {"ok": False}
+    target = ordered[index % len(ordered)]
+    name = os.path.basename(target)
+    try:
+        size = os.path.getsize(target)
+    except OSError:
+        size = 0
+    width = height = 0
+    try:
+        _ff, ffprobe = compress_tools()
+        if ffprobe:
+            width, height = _img_dims(ffprobe, target)
+    except Exception:
+        pass
+    return {"ok": True, "name": name, "width": width, "height": height, "size": size}
 
 
 def schedule_execv():
@@ -1151,6 +1622,7 @@ COMPRESS_DEFAULTS = {
     "to_jpg": 1,               # convert non-JPG formats to JPG
     "recursive": 0,            # 1 = include subdirectories
     "full_backup": 0,          # 1 = back up every image (not just ones needing compression)
+    "dedup_backup": 0,         # 1 = skip backing up images whose id already exists in any gallery
 }
 COMPRESS_FORMATS = (".jpg", ".jpeg", ".png", ".bmp", ".tiff")
 _COMPRESS_TOOLS = None        # lazily detected: ffmpeg / ffprobe (system bundled)
@@ -1159,14 +1631,20 @@ _COMPRESS_TOOLS = None        # lazily detected: ffmpeg / ffprobe (system bundle
 def compress_valid(cfg):
     """Validate and coerce a user-submitted compression config."""
     out = dict(COMPRESS_DEFAULTS)
-    for key in ("src_dir", "backup_dir"):
-        raw = os.path.normpath(str(cfg.get(key) or "").strip())
-        if not raw or not os.path.isabs(raw):
-            return None, "%s 必须是绝对路径" % ("源目录" if key == "src_dir" else "备份目录")
-        if raw in FORBIDDEN_ROOTS or raw.startswith("/etc/") or raw.startswith("/proc/"):
-            return None, "出于安全考虑，不允许使用系统目录作为%s" % (
-                "源目录" if key == "src_dir" else "备份目录")
-        out[key] = raw
+    raw = os.path.normpath(str(cfg.get("src_dir") or "").strip())
+    if not raw or not os.path.isabs(raw):
+        return None, "源目录 必须是绝对路径"
+    if raw in FORBIDDEN_ROOTS or raw.startswith("/etc/") or raw.startswith("/proc/"):
+        return None, "出于安全考虑，不允许使用系统目录作为源目录"
+    out["src_dir"] = raw
+    braw = str(cfg.get("backup_dir") or "").strip()
+    if braw:
+        braw = os.path.normpath(braw)
+        if not os.path.isabs(braw):
+            return None, "备份目录 必须是绝对路径"
+        if braw in FORBIDDEN_ROOTS or braw.startswith("/etc/") or braw.startswith("/proc/"):
+            return None, "出于安全考虑，不允许使用系统目录作为备份目录"
+    out["backup_dir"] = braw   # 空 = 不备份
     for key, lo, hi in (("max_height", 0, 20000), ("max_size_mb", 0, 2000),
                         ("q_max", 1, 100), ("q_min", 1, 100)):
         raw = cfg.get(key)
@@ -1179,8 +1657,10 @@ def compress_valid(cfg):
         out[key] = val
     if out["q_min"] > out["q_max"]:
         return None, "质量下限不能高于上限"
-    for key in ("to_jpg", "recursive", "full_backup"):
+    for key in ("to_jpg", "recursive", "full_backup", "dedup_backup"):
         out[key] = 1 if str(cfg.get(key, out[key])).strip() in ("1", "true", "on", "yes") else 0
+    if out["full_backup"] and out["dedup_backup"]:
+        return None, "全量备份和去重备份只能二选一"
     return out, ""
 
 
@@ -1382,7 +1862,7 @@ def wh_collect(cfg, ctx=None):
 
     # Optional: empty the target category folder before this run. Only plain
     # files directly inside `dest` are removed (never subdirectories), so the
-    # category stays intact. downloaded.txt is a plain file and is removed too,
+    # category stays intact. imageid.list.txt is a plain file and is removed too,
     # giving this run a clean seen-set; the global blacklist is untouched.
     if cfg.get("clear_before"):
         removed = 0
@@ -1397,7 +1877,7 @@ def wh_collect(cfg, ctx=None):
             return
         note("开始前已清空目标分类文件夹（删除 %d 个文件）" % removed)
 
-    state_file = os.path.join(dest, "downloaded.txt")
+    state_file = imageid_list_path(dest)
     seen = set()
     try:
         with open(state_file, "r", encoding="utf-8") as fh:
@@ -1799,14 +2279,15 @@ def compress_images(cfg, ctx=None):
     if not os.access(src, os.R_OK | os.W_OK):
         _fetch_fail("源目录不可读写：%s。请到 设置 → 应用管理 → RanPix → 权限设置 授权该目录" % src, ctx)
         return
-    try:
-        os.makedirs(backup, exist_ok=True)
-    except OSError as exc:
-        _fetch_fail("无法创建备份目录 %s：%s" % (backup, exc), ctx)
-        return
-    if not os.access(backup, os.W_OK):
-        _fetch_fail("备份目录不可写：%s。请先在应用权限设置里授权" % backup, ctx)
-        return
+    if backup:
+        try:
+            os.makedirs(backup, exist_ok=True)
+        except OSError as exc:
+            _fetch_fail("无法创建备份目录 %s：%s" % (backup, exc), ctx)
+            return
+        if not os.access(backup, os.W_OK):
+            _fetch_fail("备份目录不可写：%s。请先在应用权限设置里授权" % backup, ctx)
+            return
 
     max_h = cfg["max_height"]
     max_kb = cfg["max_size_mb"] * 1024 if cfg["max_size_mb"] else 0
@@ -1826,25 +2307,41 @@ def compress_images(cfg, ctx=None):
     # 文件名相同但格式不同（a.jpg / a.png）视为同名。
     backed_stems = set()
     # 本次真正落到备份目录的采集图 ID，任务收尾时登记进备份目录自己的
-    # downloaded.txt（该文件 = 所在文件夹的图片索引）。
+    # imageid.list.txt（该文件 = 所在文件夹的图片索引）。
     backed_wids = set()
-    try:
-        with os.scandir(backup) as bit:
-            for be in bit:
-                if be.is_file():
-                    backed_stems.add(os.path.splitext(be.name)[0])
-    except OSError:
-        pass
+    if backup:
+        try:
+            with os.scandir(backup) as bit:
+                for be in bit:
+                    if be.is_file():
+                        backed_stems.add(os.path.splitext(be.name)[0])
+        except OSError:
+            pass
+
+    # 去重备份：备份前扫描全库已有采集图 ID，同 ID 原图不再备份。
+    # 源目录自身排除，避免源图自我命中；只在真正备份时才登记下载记录。
+    dedup_wids = set()
+    if cfg.get("dedup_backup") and not backup:
+        note("未设置备份目录，跳过去重备份")
+    if cfg.get("dedup_backup") and backup:
+        _cache["ts"] = 0   # 强制刷新分类缓存，扫到当前全库状态
+        dedup_wids = gallery_wids(src)
+        note("去重备份：全库已有 %d 个采集图 ID，同 ID 原图将跳过备份" % len(dedup_wids))
 
     def _backup_original(path, name):
         """备份原图；备份目录已有同名（忽略格式）则跳过。返回是否可用。
 
         采集图（wallhaven-<id>）落盘后同步把 ID 记入 backed_wids，收尾时
-        写进备份目录的 downloaded.txt，让「每个文件夹的索引=现存图片」成立。
+        写进备份目录的 imageid.list.txt，让「每个文件夹的索引=现存图片」成立。
         自传图取不到 wid，不写索引。
         """
+        if not backup:
+            return True
         stem = os.path.splitext(name)[0]
         wid = image_wid(name)
+        if wid and wid in dedup_wids:
+            # 全库已有同 ID 图片：跳过备份，且不登记下载记录（备份目录无此文件）
+            return True
         if stem in backed_stems:
             if wid:
                 backed_wids.add(wid)
@@ -1886,9 +2383,14 @@ def compress_images(cfg, ctx=None):
         return
     files.sort()
 
-    # 全量备份：备份源目录所有图片（含未 Compression 候选的格式），跳过同名。
+    # 全量备份 / 去重备份：备份源目录所有图片（含非压缩候选的 webp/gif），跳过同名。
+    # 去重备份时 _backup_original 内部按 dedup_wids 跳过全库已有同 ID 的图，
+    # 这样不需要压缩的图（短边/体积达标）也会被备份。
     backed = 0
-    if cfg.get("full_backup"):
+    any_backup = cfg.get("full_backup") or cfg.get("dedup_backup")
+    if any_backup and not backup:
+        note("未设置备份目录，跳过备份")
+    if any_backup and backup:
         allimgs = []
         try:
             if cfg["recursive"]:
@@ -1904,7 +2406,7 @@ def compress_images(cfg, ctx=None):
                         if e.is_file() and os.path.splitext(e.name)[1].lower() in SUPPORTED:
                             allimgs.append(e.path)
         except OSError as exc:
-            _fetch_fail("全量备份扫描失败：%s" % exc, ctx)
+            _fetch_fail("备份扫描失败：%s" % exc, ctx)
             return
         allimgs.sort()
         for p in allimgs:
@@ -1913,10 +2415,16 @@ def compress_images(cfg, ctx=None):
             before = len(backed_stems)
             if _backup_original(p, os.path.basename(p)) and len(backed_stems) > before:
                 backed += 1
-        note("全量备份：已备份 %d 张（共 %d 张，同名或失败跳过 %d 张）"
-             % (backed, len(allimgs), len(allimgs) - backed))
+        if cfg.get("dedup_backup"):
+            note("去重备份：已备份 %d 张（共 %d 张，同 ID 已存在/同名/失败跳过 %d 张）"
+                 % (backed, len(allimgs), len(allimgs) - backed))
+        else:
+            note("全量备份：已备份 %d 张（共 %d 张，同名或失败跳过 %d 张）"
+                 % (backed, len(allimgs), len(allimgs) - backed))
 
     setst(target=src, done=0, total=len(files), page=0, error="")
+    if not backup:
+        note("未设置备份目录：本次不备份原图")
     note("开始压缩：%s（共 %d 张候选，短边≤%s，体积≤%s，编码 ffmpeg）"
          % (src, len(files), max_h or "不限", (str(cfg["max_size_mb"]) + "MB") if max_kb else "不限"))
 
@@ -1962,9 +2470,11 @@ def compress_images(cfg, ctx=None):
 
             # 1) backup original (once, keeps original format & full detail;
             #    skip if a same-name image already exists in backup dir)
-            if not _backup_original(path, name):
-                failed += 1
-                continue
+            # 去重/全量备份已在循环前统一备份所有图，这里不再重复。
+            if not any_backup:
+                if not _backup_original(path, name):
+                    failed += 1
+                    continue
 
             # Scale by SHORT EDGE (the smaller of width/height) when it exceeds
             # the ceiling. Pin that short edge to the ceiling and let ffmpeg
@@ -2030,9 +2540,9 @@ def compress_images(cfg, ctx=None):
             note("完成：%s → %dx%d，%dKB（原 %dKB）" %
                  (os.path.basename(final), nw, nh, new_kb, size_kb))
     finally:
-        # 备份目录的 downloaded.txt = 该文件夹的图片索引：把本次落盘的采集图
+        # 备份目录的 imageid.list.txt = 该文件夹的图片索引：把本次落盘的采集图
         # ID 登记进去（含取消时已备份的部分），保证「有图必有记录」。
-        if backed_wids:
+        if backup and backed_wids:
             n = add_downloaded_records(backup, backed_wids)
             if n:
                 note("备份索引：新增 %d 条下载记录（备份目录 %s）"
@@ -2091,7 +2601,7 @@ def task_rt(tid):
 def any_task_running():
     """是否有采集/压缩任务正在运行。
 
-    魔术师补拉黑会强制重扫并把「downloaded.txt 有记录但当前无文件」的 ID
+    魔术师补拉黑会强制重扫并把「imageid.list.txt 有记录但当前无文件」的 ID
     拉黑；采集任务若处于「已清空目标目录、新图尚未下完」的窗口，整批 ID 会
     被误判成外部删除。故魔术师执行前先避开任务运行期。
     """
@@ -2251,7 +2761,7 @@ def run_task_job(tid, scheduled=False):
             compress_images(dict(cfg), ctx)
             _cache["ts"] = 0.0            # compressed files changed -> refresh APIs
         else:
-            # 采集前补拉黑：把「downloaded.txt 有记录但文件已不在」的 ID 写入全局黑名单，
+            # 采集前补拉黑：把「imageid.list.txt 有记录但文件已不在」的 ID 写入全局黑名单，
             # 防止换分类采集时把外部删掉的图重新下载回来。任务在单线程 worker 串行执行，
             # 且此处早于 wh_collect 的清空目录逻辑，不会把正在下载的图误判为已删除。
             try:
@@ -2353,8 +2863,8 @@ def start_tasks():
 
 PAGE = Template("""<!doctype html><html lang="zh-CN" data-theme="$theme"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no,viewport-fit=cover">
-<link rel="icon" type="image/png" href="$base/_icon">
-<title>$title · 随机图片 API</title>
+<link rel="icon" type="image/png" href="$base/_favicon">
+<title>$title · 燃图</title>
 <script>(function(){var h=document.documentElement,p=h.getAttribute('data-theme')||'auto',
 m=window.matchMedia&&window.matchMedia('(prefers-color-scheme: dark)');
 /* 主题按设备独立：本机选择存 localStorage，不写服务端配置，手机/电脑互不同步 */
@@ -2372,11 +2882,14 @@ if(m.addEventListener)m.addEventListener('change',f);else if(m.addListener)m.add
 html,body{max-width:100%;height:100%;overflow:hidden;overscroll-behavior-x:none}
 body{margin:0;background:#f5f7fa;
 color:var(--ink);-webkit-text-size-adjust:100%;touch-action:pan-y;
-font:14px/1.6 -apple-system,BlinkMacSystemFont,"Segoe UI","Microsoft YaHei",sans-serif}
+font:14px/1.6 "PingFang SC","SF Pro Text","Helvetica Neue","Helvetica",Arial,sans-serif}
 .wrap{max-width:920px;margin:26px auto 56px;padding:0 20px}
 /* two-column shell: left nav + right content */
 .layout{display:flex;gap:18px;max-width:1180px;height:100vh;height:100dvh;
 margin:0 auto;padding:18px 20px;align-items:flex-start}
+/* 左侧列：标签栏卡片 + 下方独立魔术师模块（两者互不嵌套） */
+.leftcol{width:196px;flex:0 0 196px;height:100%;display:flex;flex-direction:column;gap:12px;align-self:stretch}
+.leftcol>.side{width:100%;flex:0 1 auto;max-height:none;overflow-y:auto}
 .side{width:196px;flex:0 0 196px;background:#fff;border:1px solid var(--line);border-radius:14px;
  box-shadow:0 2px 10px rgba(31,35,40,.05);padding:14px 10px;
  height:auto;max-height:100%;overflow-y:auto;align-self:flex-start}
@@ -2390,6 +2903,10 @@ margin:0 auto;padding:18px 20px;align-items:flex-start}
 .nav a.on{background:#eaf0ff;color:var(--brand);font-weight:600}
 .nav a svg{width:17px;height:17px;flex:none;stroke:currentColor;fill:none;stroke-width:1.8;
  stroke-linecap:round;stroke-linejoin:round}
+.nav a svg.ico-f{display:none;fill:currentColor;stroke:none}
+/* 标签栏选中项：图标切换为面型（电脑端+手机端通用），未选中保持线型 */
+.nav a.on svg:not(.ico-f){display:none}
+.nav a.on svg.ico-f{display:block}
 /* 右侧内容区整体不滚动；卡片自己撑满高度，滚动交给卡片内部的 .card-body */
 .main{flex:1;min-width:0;height:100%;overflow:hidden;padding:0}
 .panel{display:none}
@@ -2408,12 +2925,18 @@ h1{font-size:20px;font-weight:650;color:#fff;margin:0;min-width:0;overflow-wrap:
 .main .card{display:flex;flex-direction:column;flex:0 1 auto;height:auto;max-height:100%;min-height:0;margin:0;overflow:hidden}
 /* padding-top 26px 使标题分割线与左侧品牌图标下的分割线精确对齐 */
 .card h2{flex:0 0 auto;font-size:15px;font-weight:600;margin:0;display:flex;align-items:center;gap:9px;
- background:#fff;padding:26px 20px 14px 22px;border-bottom:1px solid var(--line)}
+ position:relative;background:#fff;padding:26px 20px 14px 22px;border-bottom:1px solid var(--line)}
 /* 卡片内容滚动区：滚动条紧贴卡片内侧右缘，滚动只发生在这里，不带动标题和卡片 */
 .card-body{flex:0 1 auto;min-height:0;overflow-y:auto;overflow-x:hidden;overscroll-behavior:contain;
  padding:16px 20px 20px 22px;scrollbar-gutter:stable}
 .card h2::before{content:"";width:7px;height:15px;border-radius:3px;background:var(--accent,#c9d0da);flex:none}
 .c-run{--accent:var(--c-run)}.c-set{--accent:var(--c-set)}.c-api{--accent:var(--c-api)}
+.theme-icon{position:absolute;right:20px;top:calc(50% + 6px);transform:translateY(-50%);display:inline-flex;align-items:center;justify-content:center;
+ width:30px;height:30px;padding:0;border:0;background:transparent;color:inherit;border-radius:6px;
+ cursor:pointer;-webkit-tap-highlight-color:transparent;outline:none}
+.theme-icon:hover,.theme-icon:active,.theme-icon:focus{background:transparent}
+.theme-icon svg{width:18px;height:18px;stroke:currentColor;fill:none;stroke-width:1.7;
+ stroke-linecap:round;stroke-linejoin:round}
 .c-wall{--accent:var(--c-wall)}.c-zip{--accent:var(--c-zip)}.c-help{--accent:var(--c-help)}
 /* 使用说明常驻展开（无折叠）；标题固定在卡片顶部，内容在 help-body 内滚动 */
 .help-summary{font-size:15px;font-weight:600;
@@ -2424,6 +2947,8 @@ background:#fff;padding:26px 20px 14px 22px;margin:0;border-bottom:1px solid var
 #helpbox{display:flex;flex-direction:column;flex:0 1 auto;height:auto;max-height:100%;min-height:0}
 .help-body{flex:0 1 auto;min-height:0;overflow-y:auto;overflow-x:hidden;overscroll-behavior:contain;
  padding:16px 20px 20px 22px;scrollbar-gutter:stable}
+/* 手机端专用折叠「使用说明」：桌面端隐藏，仍走独立导航标签 */
+.m-help{display:none}
 code{background:#f1f3f5;padding:2px 6px;border-radius:5px;font-size:12.5px;
 word-break:break-all;overflow-wrap:anywhere}
 a{color:#185fa5;text-decoration:none;overflow-wrap:anywhere}
@@ -2449,19 +2974,22 @@ white-space:nowrap;background:#1f2328;color:#fff;font-size:12px;font-weight:400;
 padding:5px 8px;border-radius:5px;box-shadow:0 3px 10px rgba(0,0,0,.18)}
 .advrow label:hover .hint{display:block}
 .stats{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:10px 12px}
-.stat{min-width:0;background:#f7f9fc;border:1px solid #eef1f5;border-radius:9px;padding:10px 12px}
+.stat{min-width:0;background:#f7f9fc;border:1px solid #ccd5e0;border-radius:9px;padding:10px 12px}
 .stat .k{font-size:12px;color:var(--muted);display:flex;align-items:center;gap:6px}
 .stat .k::before{content:"";width:5px;height:5px;border-radius:50%;background:var(--c-run);flex:none}
 .stat .v{margin-top:3px;min-width:0;overflow-wrap:anywhere;font-weight:600;font-size:13.5px}
 .apis{display:flex;flex-direction:column;gap:8px}
 #tasklist,#zlist{display:flex;flex-direction:column;gap:12px}
 .api{display:flex;flex-wrap:wrap;align-items:center;gap:6px 10px;
-padding:11px 13px;border:1px solid #eef1f5;border-radius:9px;background:#fbfcfe;
+padding:11px 13px;border:1px solid #ccd5e0;border-radius:9px;background:#fbfcfe;
 min-width:0;transition:border-color .15s,background .15s}
-.api:hover{border-color:#d9e0ea;background:#f8fafd}
+.api:hover{border-color:#aebccd;background:#f8fafd}
 .api .name{min-width:0;flex:1 1 auto;overflow:hidden;text-overflow:ellipsis;
 white-space:nowrap}
 .api .num{flex:none;color:#656d76;font-size:13px;white-space:nowrap}
+/* 接口名 /文件夹 的灰色底：加深并做成与右侧按钮同高、同圆角 */
+.api .name code{display:inline-flex;align-items:center;min-height:38px;padding:0 12px;
+border-radius:6px;background:#f1f3f5;font-weight:500;vertical-align:middle}
 .api .acts{display:flex;flex:none;flex-wrap:nowrap;align-items:center;gap:8px;min-width:0}
 /* The link used to be a stretched flex item, so its text sat at the top while
    the button's label was vertically centred. Give it the same box height and
@@ -2469,8 +2997,30 @@ white-space:nowrap}
 .api .acts a{display:inline-flex;align-items:center;min-height:38px;
 font:inherit;line-height:1.2;white-space:nowrap}
 .api .acts button{min-height:38px;line-height:1.2}
+/* 预览入口做成与其他 API 按钮一致的描边按钮 */
+.api .acts a.pv{border:1px solid var(--brand);background:#fff;border-radius:6px;
+ color:var(--brand);padding:7px 12px;cursor:pointer}
+.api .acts a.pv:hover{background:#eaf0ff}
+/* API 按钮图标：默认（电脑端）隐藏，手机端媒体查询里显示 */
+.api .acts .ai,.api .acts .ac{display:none}
 .api .tacts{flex:1 1 100%;flex-wrap:wrap}
 .api .tacts button{flex:0 1 auto}
+/* 任务按钮状态化：颜色 + 图标双重编码 */
+.api .acts.tacts button{display:inline-flex;align-items:center;gap:5px}
+.api .acts.tacts button .ai{display:block;width:16px;height:16px;flex:none}
+.api .acts.tacts button[data-act=edit],.api .acts.tacts button[data-act=log]{border-color:currentColor}
+.api .acts.tacts button.tgreen{background:#fff;border-color:#1a7f37;color:#1a7f37}
+.api .acts.tacts button.tblue{background:#fff;border-color:#4a63d8;color:#4a63d8}
+.api .acts.tacts button.tred{background:#fff;border-color:#d92d20;color:#d92d20}
+.api .acts.tacts button.torange{background:#fff;border-color:#d97706;color:#d97706}
+.api .acts.tacts button.tredol{color:#d92d20;border-color:currentColor;background:#fff}
+.api .acts.tacts button:disabled{opacity:.42;cursor:not-allowed}
+.api .acts.tacts button.tblue:disabled{opacity:.92;cursor:default}
+.api .acts.tacts button.tgreen:hover{background:#eaf5ee;border-color:#146c2e;color:#146c2e}
+.api .acts.tacts button.tblue:hover{background:#eef1fd;border-color:#3d54c0;color:#3d54c0}
+.api .acts.tacts button.tred:hover{background:#ffe9e6;border-color:#b42318;color:#b42318}
+.api .acts.tacts button.torange:hover{background:#fdf0e3;border-color:#b45309;color:#b45309}
+.api .acts.tacts button.tredol:hover{background:#ffe9e6;border-color:currentColor}
 .api .note{flex:1 1 100%;font-size:12.5px;overflow-wrap:anywhere}
 .cpbox{flex:1 1 100%;-webkit-user-select:text;user-select:text;-webkit-touch-callout:default}
 button{border:1px solid #d5d9de;background:#fff;border-radius:6px;padding:7px 12px;
@@ -2492,6 +3042,7 @@ border-radius:3px;cursor:pointer;vertical-align:middle;margin-left:6px}
 .chkicon svg{stroke:currentColor;fill:none;stroke-width:2;stroke-linecap:round;stroke-linejoin:round}
 .chkicon svg circle{fill:currentColor}
 .chkicon:hover{background:rgba(127,127,127,.12)}
+#consistency{display:inline-flex;align-items:center;vertical-align:middle}
 #consistency.c-ok{color:#1a7f37}
 #consistency.c-bad{color:#b42318}
 html.theme-dark #consistency.c-ok{color:#3fb950}
@@ -2501,19 +3052,31 @@ html.theme-dark #consistency.c-bad{color:#f85149}
 .kv{color:#656d76;font-size:13px;overflow-wrap:anywhere}
 .badge{display:inline-block;padding:1px 7px;border-radius:10px;font-size:12px;
 background:#eef1f6;color:#4a5361}
+/* 任务卡片里的目标分类/循环时间徽章：胶囊改圆角矩形 */
+#tasklist .badge,#zlist .badge{border-radius:5px}
+/* 任务卡片除标题（任务名 b）外，其余文字不加粗 */
+#tasklist .badge,#zlist .badge,#tasklist .note,#zlist .note,
+#tasklist .acts.tacts button,#zlist .acts.tacts button{font-weight:400}
+/* 电脑端任务卡片字号整体加大一号（手机端不在此媒体查询内，不受影响） */
+@media(min-width:641px){
+ #tasklist .api .name,#zlist .api .name{font-size:15px}
+ #tasklist .api .badge,#zlist .api .badge{font-size:13px}
+ #tasklist .api .note,#zlist .api .note{font-size:13.5px}
+ #tasklist .api .acts.tacts button,#zlist .api .acts.tacts button{font-size:15px}
+}
 .fbar{height:8px;background:#eef1f6;border-radius:6px;overflow:hidden;margin:12px 0 8px}
 .fbar>i{display:block;height:100%;width:0;background:#4a63d8;transition:width .3s}
-.flog{max-height:170px;overflow:auto;background:#f6f8fa;border:1px solid #eef0f2;
+.flog{max-height:170px;overflow:auto;background:#f6f8fa;border:1px solid #ccd5e0;
 border-radius:8px;padding:9px 11px;font:12px/1.65 ui-monospace,SFMono-Regular,Consolas,monospace;
 color:#4a5361;white-space:pre-wrap;word-break:break-all;margin-top:10px}
 .frow{display:flex;flex-wrap:wrap;align-items:center;gap:8px;margin-top:12px}
 .fstatus{font-size:13px;color:#656d76;min-width:0;overflow-wrap:anywhere}
 #tformbox>summary{color:var(--c-wall);font-weight:600}
 #tformbox[open]>summary{margin-bottom:14px}
-#tformbox{background:#fff;border:1px dashed #e6d5c4;border-radius:10px;padding:12px 14px}
+#tformbox{background:#fff;border:1px dashed #c8a578;border-radius:10px;padding:12px 14px}
 #zformbox>summary{color:var(--c-zip);font-weight:600}
 #zformbox[open]>summary{margin-bottom:14px}
-#zformbox{background:#fff;border:1px dashed #cfe6d8;border-radius:10px;padding:12px 14px}
+#zformbox{background:#fff;border:1px dashed #9cc7aa;border-radius:10px;padding:12px 14px}
 #zformbox .sec{color:#1c7a4d;background:#eafaf1}
 .zpath input{font-size:16px}
 /* Task editor: table-style sections with compact checkbox groups */
@@ -2539,7 +3102,7 @@ background-image:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/sv
 .opts input[type=checkbox]:disabled{opacity:.4;cursor:not-allowed}
 .opts label.off{color:#a0a6ad}
 /* 设置页开关：保留原生 checkbox 语义，视觉做成滑动开关 */
-.cleanup-row{padding:12px 14px;border:1px solid var(--line);border-radius:12px;background:#fff}
+.cleanup-row{padding:12px 14px;border:1px solid #c8d0da;border-radius:12px;background:#fff}
 .cleanup-row label{display:inline-flex;align-items:center;gap:8px;margin-bottom:0;
 font-size:15px;font-weight:600;color:#1f2328;cursor:pointer}
 .cleanup-row .kv{display:block;margin-top:5px}
@@ -2574,7 +3137,7 @@ font-size:14px;color:#4a5361;transition:background .15s,border-color .15s,color 
 #z_day_box input:checked+span{background:var(--c-zip);border-color:var(--c-zip);color:#fff}
 #day_box input[type=checkbox],#z_day_box input[type=checkbox]{position:absolute;inset:0;width:100%;height:100%;
 margin:0;border:0;background:none;opacity:0;cursor:pointer;z-index:1}
-.apikeybox{border:1px solid #f0e0d0;border-radius:10px;
+.apikeybox{border:1px solid #d9b892;border-radius:10px;
 padding:12px 14px;margin-bottom:14px;background:#fffaf5}
 .apikeybox .frow{margin-top:6px}
 .apikeybox input[type=password]{flex:1 1 240px}
@@ -2636,7 +3199,8 @@ background:rgba(255,255,255,.45);color:#fff;pointer-events:none;user-select:none
 -webkit-backdrop-filter:blur(10px);backdrop-filter:blur(10px)}
 #pv .bwrap #pvTitle{top:8px;left:8px}
 #pv .bwrap #pvId{bottom:8px;left:8px}
-#pv .bwrap #pvIdx{bottom:8px;right:8px}
+#pv .bwrap #pvIdx{bottom:8px;right:8px;pointer-events:auto;cursor:pointer}
+#pv .bwrap #pvIdx:hover{background:rgba(255,255,255,.78)}
 /* 关闭按钮：右上角角标 */
 #pv .bwrap #pvX{position:absolute;right:8px;top:8px;z-index:5;
 display:inline-flex;align-items:center;justify-content:center;padding:0;
@@ -2647,6 +3211,7 @@ background:rgba(255,255,255,.45);color:#fff;cursor:pointer;
 /* 深色模式：角标回深色底白字 */
 html.theme-dark #pv .bwrap #pvTitle,html.theme-dark #pv .bwrap #pvId,html.theme-dark #pv .bwrap #pvIdx,
 html.theme-dark #pv .bwrap #pvX{background:rgba(20,24,30,.45);color:#fff}
+html.theme-dark #pv .bwrap #pvIdx:hover{background:rgba(40,48,58,.82)}
 #pv .pvn{display:none;position:absolute;top:50%;transform:translateY(-50%);z-index:3;
 width:44px;height:44px;padding:0;align-items:center;justify-content:center;border-radius:50%;
 background:rgba(255,255,255,.45);border:0;color:#fff;cursor:pointer;
@@ -2673,6 +3238,19 @@ padding:18px 18px 16px;box-shadow:0 10px 30px rgba(0,0,0,.25)}
 #pv .cfm .cfmk input{width:16px;height:16px;min-width:0;margin:0;padding:0;
 -webkit-appearance:checkbox;appearance:checkbox;accent-color:#4a63d8}
 #pv .cfm .cfmact{display:flex;justify-content:flex-end;gap:8px;margin-top:16px}
+#pv .cfm .mv-sel{margin-top:14px}
+#pv .cfm .jnum{width:100%;margin-top:14px;padding:9px 10px;border:1px solid var(--line);border-radius:8px;background:#fff;color:#1f2328;font-size:15px;box-sizing:border-box;-webkit-appearance:none;appearance:none}
+html.theme-dark #pv .cfm .jnum{background:#21262d;border-color:#30363d;color:var(--ink)}
+/* 图片信息浮层：卡片贴底栏上方、半透明、三行信息居中 */
+#pv #pvInfoBox{align-items:flex-end;background:transparent;padding:0}
+#pv #pvInfoBox .cfmcard{background:rgba(255,255,255,.30);margin-bottom:76px;padding:12px 16px;max-width:230px}
+#pv #pvInfoBox .cfmd{text-align:center;font-size:13px;line-height:1.45;color:#fff}
+html.theme-dark #pv #pvInfoBox .cfmcard{background:rgba(22,27,34,.55)}
+/* 手机端图片信息卡片：宽、高各再减 10% */
+@media(max-width:900px){
+ #pv #pvInfoBox .cfmcard{max-width:166px;padding:8px 13px}
+ #pv #pvInfoBox .cfmd{font-size:12px;line-height:1.28}
+}
 /* 全屏看图：铺满整个 WebView/iframe，不依赖浏览器 Fullscreen API（iframe 内常被拦截） */
 #pv.full{padding:0;background:#f5f7fa}
 #pv.full .card{max-width:none;width:100%;height:100%;max-height:none;border:0;border-radius:0}
@@ -2685,16 +3263,47 @@ background:rgba(255,255,255,.30);border-bottom-color:rgba(0,0,0,.06)}
 #pv.full .foot{position:absolute;bottom:0;left:0;right:0;z-index:4;
 background:rgba(255,255,255,.30);border-top-color:rgba(0,0,0,.06)}
 @media(max-width:900px){
- .layout{flex-direction:column;align-items:stretch;height:100vh;height:100dvh;margin:0;padding:12px;gap:12px}
- .side{width:100%;flex:none;height:auto;max-height:none;overflow:visible;position:static;padding:12px}
+ .layout{flex-direction:column;align-items:stretch;height:100vh;height:100dvh;margin:0;
+  padding:8px 8px calc(67px + env(safe-area-inset-bottom,0px));gap:12px}
+ /* 手机端：左侧容器不占空间（side 为 fixed 底栏宿主，魔术师按钮 fixed 悬浮） */
+ .leftcol{width:100%;flex:none;height:0;max-height:none;display:block}
+ /* 手机端移除顶部品牌卡片：side 仅作 fixed 底栏的宿主，压成零高度透明容器（不能 display:none，否则底栏一起消失） */
+ .side{width:100%;flex:none;height:0;max-height:none;overflow:visible;position:static;padding:0;
+  border:0;border-radius:0;box-shadow:none;background:transparent}
  /* 关键：锁定主区宽度=视口减去 padding，避免被卡片内长文本 min-content 撑破屏幕 */
  /* 高度改用 flex 传递（不再依赖 height:auto + 百分比）：让 panel 撑满主区，
     卡片 max-height:100% 与正文 .help-body/.card-body 的滚动才能生效 */
  .main{flex:1;min-height:0;height:auto;width:100%;min-width:0;display:flex;flex-direction:column}
  .panel.on{flex:1;min-height:0;height:auto}
- .brand{padding-bottom:10px;margin-bottom:6px}
- .nav{flex-direction:row;overflow-x:auto;-webkit-overflow-scrolling:touch;gap:4px;padding-bottom:3px}
- .nav a{flex:0 0 auto;padding:9px 13px;font-size:13.5px}
+ .brand{display:none}
+ /* 手机端去掉每个内容页最外层大卡片样式（白底/边框/圆角/阴影），内容直接铺在页面背景上；
+    内部 .stat/.api 等自带背景不受影响。用高特异性覆盖其后的深色模式 .card 规则 */
+ .main>.panel>.card{background:transparent;border:0;border-radius:0;box-shadow:none}
+ .main>.panel>.card h2{background:transparent;border-bottom:0;padding:2px 10px 10px}
+ .theme-icon{right:10px;top:calc(50% - 4px)}
+ .card-body{padding-left:10px;padding-right:10px}
+ html.theme-dark .main>.panel>.card,html.theme-dark .main>.panel>.card h2{background:transparent}
+ /* 手机 App 式底部标签栏：图标在上、文字在下，5 项均分，固定在视口底部 */
+ .nav{position:fixed;left:0;right:0;bottom:-10px;z-index:100;flex-direction:row;gap:2px;
+  overflow:visible;padding:6px 4px calc(6px + env(safe-area-inset-bottom,0px));
+  background:#fff;border-top:1px solid var(--line);border-radius:0;
+  box-shadow:0 -2px 12px rgba(31,35,40,.06)}
+ .nav a{flex:1 1 0;min-width:0;flex-direction:column;align-items:center;justify-content:center;
+  gap:3px;padding:5px 2px;font-size:11px;border-radius:9px;white-space:nowrap}
+ .nav a svg{width:24px;height:24px}
+ /* 手机端：使用说明并入设置页，隐藏独立导航标签 */
+ .nav a[data-p="help"]{display:none}
+ /* 使用说明折叠块（原生 details，默认收起，内容点击展开） */
+ .m-help{display:block;margin-top:16px;border:1px solid #c8d0da;border-radius:12px;background:#fff;overflow:hidden}
+ .m-help>summary{list-style:none;cursor:pointer;display:flex;align-items:center;gap:9px;
+  padding:13px 14px;font-size:14px;font-weight:600;color:var(--ink);user-select:none;-webkit-tap-highlight-color:transparent;outline:none}
+ .m-help>summary::-webkit-details-marker{display:none}
+ .m-help>summary::after{content:"";margin-left:auto;width:8px;height:8px;
+  border-right:2px solid #8b949e;border-bottom:2px solid #8b949e;
+  transform:rotate(45deg);transition:transform .18s}
+ .m-help[open]>summary::after{transform:rotate(225deg)}
+ .m-help>summary:focus,.m-help>summary:active{background:transparent;outline:none}
+ .m-help .help-body{padding:4px 14px 14px;overflow:visible}
  /* 手机端竖屏看图：以图片区高度铺满为基准等比缩放（长图一屏看全，宽度自适应不裁切）；旋转态另有规则 */
  #pv.full:not(.rot90):not(.rot270):not(.rot180) .frame{display:flex;align-items:center;justify-content:center;
   width:100%;height:100%;max-width:none;max-height:none}
@@ -2703,14 +3312,14 @@ background:rgba(255,255,255,.30);border-top-color:rgba(0,0,0,.06)}
 }
 @media(max-width:640px){
  .wrap{margin:16px auto 40px;padding:0 12px}
- .card-body,.help-body{padding:12px 14px 16px}
+ .card-body,.help-body{padding:12px 10px 16px}
  h1{font-size:19px}
  .grid>div,.grid>div.sm,.grid>div.grow{flex:1 1 100%}
  .grid>.btnrow{flex:1 1 100%!important;min-width:0!important;gap:6px}
  .grid>.btnrow button{flex:1 1 0;min-width:0;padding-left:5px;padding-right:5px}
  .grid>.btnrow .chkicon{margin-left:3px}
  .cleanup-row label{display:flex;justify-content:space-between;align-items:center;width:100%}
- .cleanup-row .kv{text-align:right}
+ .cleanup-row .kv{text-align:left}
  .theme-row{gap:8px}
  .theme-row .tset{flex:0 1 160px;width:160px;margin-left:auto}
  .sched .sf,.sched .sf.week{flex:1 1 100%}
@@ -2720,6 +3329,7 @@ background:rgba(255,255,255,.30);border-top-color:rgba(0,0,0,.06)}
  .stats{gap:10px 12px}
  .api{gap:6px 8px;max-width:100%}
  .api .name{max-width:100%;min-width:0}
+ .api .name code{min-height:32px}
  .api .name .badge{max-width:100%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;vertical-align:bottom}
  .api .note{max-width:100%;min-width:0}
  .api .acts{max-width:100%}
@@ -2728,9 +3338,21 @@ background:rgba(255,255,255,.30);border-top-color:rgba(0,0,0,.06)}
  .apikeybox .frow{flex-wrap:nowrap}
  .apikeybox .frow input{flex:1 1 auto;min-width:0;margin-left:-5px}
  #keysave{flex:none;margin-right:-5px}
- .api .acts{gap:6px}
- .api .acts button{padding:6px 9px;font-size:13px}
- .api .acts a{font-size:13px}
+ .api .acts:not(.tacts){flex:none;justify-content:flex-end;gap:6px}
+ .api .acts:not(.tacts) button,.api .acts a.pv{display:inline-flex;align-items:center;justify-content:center;width:32px;height:32px;min-height:32px;padding:0}
+ .api .acts.tacts{flex:1 1 100%;flex-wrap:nowrap;justify-content:space-between;gap:6px}
+ .api .acts.tacts button{display:inline-flex;align-items:center;justify-content:center;flex:1 1 0;min-width:0;height:30px;min-height:30px;padding:0 3px;gap:2px;font-size:11px}
+ .api .acts .at{display:none}
+ .api .acts.tacts .at{display:inline;white-space:nowrap}
+ .api .acts .ai{display:block;width:15px;height:15px}
+ .api .acts.tacts button .ai{width:15px;height:15px}
+ .api .acts .copied .ai{display:none}
+ .api .acts .copied .ac{display:block;width:18px;height:18px}
+ .cp-toast{position:fixed;left:50%;top:50%;transform:translate(-50%,-50%);z-index:10010;
+  background:rgba(28,32,40,.94);color:#fff;padding:12px 22px;border-radius:10px;
+  font-size:14px;line-height:1.4;white-space:nowrap;pointer-events:none;
+  opacity:0;transition:opacity .2s}
+ .cp-toast.on{opacity:1}
  /* 预览弹层：全屏/关闭紧挨右上、底部按钮居中；全屏高度用 dvh 避开手机地址栏 */
  #pv .bar span{flex:1 1 auto}
  #pvFull{transform:translateX(-2px)}
@@ -2749,15 +3371,29 @@ html.theme-dark .side,html.theme-dark .card,html.theme-dark .card h2,html.theme-
 html.theme-dark .sched .clrbox,html.theme-dark #day_box label span,html.theme-dark #z_day_box label span,html.theme-dark #pv .card,html.theme-dark #pv .cfm .cfmcard{background:#161b22}
 html.theme-dark .side,html.theme-dark .card{box-shadow:none}
 html.theme-dark .brand b,html.theme-dark .opts label,html.theme-dark #pv .cfm .cfmt,html.theme-dark #pv .cfm .cfmk{color:var(--ink)}
+html.theme-dark .nav{background:#161b22;border-top-color:#30363d;box-shadow:none}
 html.theme-dark .nav a{color:#8b949e}
 html.theme-dark .nav a:hover{background:#21262d;color:var(--ink)}
 html.theme-dark .nav a.on{background:#1f2a4a;color:var(--brand)}
 html.theme-dark .head{background:linear-gradient(120deg,#2f3f7a,#3a4a8f)}
 html.theme-dark code{background:#21262d}
+html.theme-dark .api .name code{background:#21262d;color:var(--ink)}
 html.theme-dark a{color:#6a9fd8}
+html.theme-dark .api .acts a.pv{background:#21262d;border-color:var(--brand);color:var(--brand)}
+html.theme-dark .api .acts a.pv:hover{background:#1f2a4a}
+html.theme-dark .api .acts.tacts button.tgreen{background:#12261a;border-color:#2a6e48;color:#5ddb92}
+html.theme-dark .api .acts.tacts button.tblue{background:#1f2a4a;border-color:#4a63d8;color:#8ab4ff}
+html.theme-dark .api .acts.tacts button.tred{background:#2a1618;border-color:#8a4a44;color:#ff8a80}
+html.theme-dark .api .acts.tacts button.torange{background:#2b1f10;border-color:#8a5a20;color:#f0a868}
+html.theme-dark .api .acts.tacts button.tredol{background:#2a1618;border-color:currentColor;color:#ff8a80}
+html.theme-dark .api .acts.tacts button.tgreen:hover{background:#1a3524;border-color:#5ddb92}
+html.theme-dark .api .acts.tacts button.tblue:hover{background:#2a3a6a;border-color:#8ab4ff}
+html.theme-dark .api .acts.tacts button.tred:hover{background:#3a1e1e;border-color:#ff8a80}
+html.theme-dark .api .acts.tacts button.torange:hover{background:#3a2a14;border-color:#f0a868}
 html.theme-dark input,html.theme-dark select,html.theme-dark textarea{background:#0d1117;border-color:#30363d;color:var(--ink)}
 html.theme-dark label,html.theme-dark .meta,html.theme-dark .kv,html.theme-dark .fstatus,html.theme-dark .api .num,html.theme-dark #pv .foot .u{color:var(--muted)}
-html.theme-dark .stat,html.theme-dark .api,html.theme-dark .flog,html.theme-dark .badge,html.theme-dark .fbar{background:#1c2128;border-color:#30363d}
+html.theme-dark .stat,html.theme-dark .api,html.theme-dark .flog{background:#1c2128;border-color:#4a525c}
+html.theme-dark .badge,html.theme-dark .fbar{background:#1c2128;border-color:#30363d}
 html.theme-dark .api:hover{background:#222831}
 html.theme-dark .flog,html.theme-dark .badge{color:#b1bac4}
 html.theme-dark button{background:#21262d;border-color:#3a4149;color:var(--ink)}
@@ -2773,9 +3409,13 @@ html.theme-dark .sec{color:#e0b070;background:#2d2418}
 html.theme-dark #zformbox .sec{color:#7ee0ac;background:#143026}
 html.theme-dark .opts input[type=checkbox]{border-color:#4a525c;background-color:#0d1117}
 html.theme-dark .opts label.off{color:#6e7681}
-html.theme-dark .cleanup-row{background:#161b22;border-color:var(--line)}
+html.theme-dark .cleanup-row{background:#161b22;border-color:#4a525c}
 html.theme-dark .cleanup-row label{color:var(--ink)}
 html.theme-dark .theme-row label{color:var(--ink)}
+html.theme-dark .theme-icon{background:transparent;border-color:transparent;color:var(--ink)}
+html.theme-dark .theme-icon:hover,.theme-icon:active,.theme-icon:focus{background:transparent}
+html.theme-dark .m-help{background:#161b22;border-color:#4a525c}
+html.theme-dark .m-help>summary{color:var(--ink)}
 html.theme-dark .cleanup-row input[type=checkbox]{background:#30363d;border-color:#9aa4b2}
 html.theme-dark .cleanup-row input[type=checkbox]::before{background:#9aa4b2}
 html.theme-dark .cleanup-row input[type=checkbox]:checked{background:#4a63d8;border-color:#4a63d8}
@@ -2783,9 +3423,9 @@ html.theme-dark .cleanup-row input[type=checkbox]:checked::before{background:#ff
 html.theme-dark .keydot{background:#ff8a80}
 html.theme-dark .keydot.on{background:#5ddb92}
 html.theme-dark #day_box label span,html.theme-dark #z_day_box label span{color:#b1bac4}
-html.theme-dark #tformbox{border-color:#4a3a2a}
-html.theme-dark #zformbox{border-color:#2a4a38}
-html.theme-dark .apikeybox{border-color:#4a3a2a;background:#241c14}
+html.theme-dark #tformbox{border-color:#6b533a}
+html.theme-dark #zformbox{border-color:#3d6b50}
+html.theme-dark .apikeybox{border-color:#6b533a;background:#241c14}
 html.theme-dark .tcur{background:#0d1117;border-color:#30363d;color:var(--ink)}
 html.theme-dark .tcur::after{border-color:#8b949e}
 html.theme-dark .topts{background:#161b22;border-color:#30363d}
@@ -2813,8 +3453,8 @@ html.theme-dark #pv.full .foot{background:rgba(20,24,30,.30);border-top-color:rg
 /* 电脑窗口预览：底栏图标圆形边框；底栏自身补下圆角（fnOS WebView 对父级 overflow+圆角裁剪不稳） */
 #pv:not(.full) .foot{border-radius:0 0 12px 12px}
 #pv:not(.full) .foot button{border-radius:999px}
-#pv .foot #pvMagic,#pv .foot #pvDel,#pv .foot #pvRotCcw,#pv .foot #pvRot,#pv .foot #pvFull{display:inline-flex;align-items:center;justify-content:center;flex:none;padding:0;width:30px;height:30px}
-#pv .foot #pvMagic svg,#pv .foot #pvDel svg,#pv .foot #pvRotCcw svg,#pv .foot #pvRot svg,#pv .foot #pvFull svg{width:16px;height:16px;stroke:currentColor;fill:none;stroke-width:1.8;stroke-linecap:round;stroke-linejoin:round}
+#pv .foot #pvMagic,#pv .foot #pvDel,#pv .foot #pvMove,#pv .foot #pvInfo,#pv .foot #pvRotCcw,#pv .foot #pvRot,#pv .foot #pvSaveRot,#pv .foot #pvFull{display:inline-flex;align-items:center;justify-content:center;flex:none;padding:0;width:30px;height:30px}
+#pv .foot #pvMagic svg,#pv .foot #pvDel svg,#pv .foot #pvMove svg,#pv .foot #pvInfo svg,#pv .foot #pvRotCcw svg,#pv .foot #pvRot svg,#pv .foot #pvSaveRot svg,#pv .foot #pvFull svg{width:16px;height:16px;stroke:currentColor;fill:none;stroke-width:1.8;stroke-linecap:round;stroke-linejoin:round}
 /* 旋转按钮：电脑端与手机端底栏都显示（沿用底栏图标按钮规则，此处不再隐藏） */
 /* 长图滚动条：隐藏原生滚动条，改用悬浮在图片上的半透明自定义滑块 */
 #pv .bwrap{position:relative;flex:1 1 auto;min-height:0;display:flex}
@@ -2839,6 +3479,14 @@ background:rgba(0,0,0,.3);-webkit-backdrop-filter:blur(10px);backdrop-filter:blu
  #pv.full .foot{bottom:12px}
  #pv.full .foot button{border-radius:999px}
  #pv.full .bar button{width:34px;height:34px;border-radius:50%}
+ /* 电脑全屏双击图片：沉浸模式，隐藏所有悬浮元素；再次双击恢复 */
+ #pv.full.quiet .bar,#pv.full.quiet .foot,#pv.full.quiet .pvn,#pv.full.quiet .pvscroll,
+ #pv.full.quiet .bwrap #pvTitle,#pv.full.quiet .bwrap #pvId,#pv.full.quiet .bwrap #pvIdx,
+ #pv.full.quiet .bwrap #pvX{display:none!important}
+ /* 电脑窗口预览：中间段单击只隐藏角标/左右按钮/滚动条，保留底栏 */
+ #pv:not(.full).quiet .bwrap #pvTitle,#pv:not(.full).quiet .bwrap #pvId,
+ #pv:not(.full).quiet .bwrap #pvIdx,#pv:not(.full).quiet .bwrap #pvX,
+ #pv:not(.full).quiet .pvn,#pv:not(.full).quiet .pvscroll{display:none!important}
  /* 窗口预览：顶栏/底栏回到 flex 流，与图片顶边/底边对齐，不再覆盖图片 */
  #pv:not(.full) .bar,#pv:not(.full) .foot{position:relative;inset:auto}
 }
@@ -2848,6 +3496,8 @@ background:rgba(0,0,0,.3);-webkit-backdrop-filter:blur(10px);backdrop-filter:blu
  #pv.full .foot button{border-radius:999px}
  /* 手机端直接全屏，无需全屏/退出全屏按钮 */
  #pv .foot #pvFull{display:none}
+ /* 图片信息按钮仅在电脑端显示 */
+ #pv .foot #pvInfo{display:none}
  /* 手机端显示旋转按钮：逆时针在左、顺时针在右（覆盖底栏隐藏规则） */
  #pv .foot #pvRotCcw,#pv .foot #pvRot{display:inline-flex}
  /* 手机端显示左右切图按钮，贴合图片两侧（JS 计算坐标） */
@@ -2869,6 +3519,11 @@ html.theme-dark #pv.full .foot #pvDel,html.theme-dark #pv.full .foot #pvDel:hove
   width:100vh;height:100vw;max-width:none;max-height:none}
  #pv.rot90 .card{transform:translate(-50%,-50%) rotate(90deg)}
  #pv.rot270 .card{transform:translate(-50%,-50%) rotate(-90deg)}
+ /* 信息卡片浮层跟随卡片一起旋转：与 .card 同尺寸同变换，卡片贴在旋转后的图片底边 */
+ #pv.rot90 #pvInfoBox,#pv.rot270 #pvInfoBox{position:absolute;left:50%;top:50%;right:auto;bottom:auto;
+  width:100vh;height:100vw;max-width:none;max-height:none;flex:none}
+ #pv.rot90 #pvInfoBox{transform:translate(-50%,-50%) rotate(90deg)}
+ #pv.rot270 #pvInfoBox{transform:translate(-50%,-50%) rotate(-90deg)}
  #pv.rot180 .card{transform:rotate(180deg)}
  /* 旋转后顶栏/底栏：宽度以底栏四按钮为准、两栏同宽（JS 同步），胶囊悬浮在图片上层 */
  #pv.rot90 .bar,#pv.rot270 .bar,
@@ -2886,19 +3541,63 @@ html.theme-dark #pv.full .foot #pvDel,html.theme-dark #pv.full .foot #pvDel:hove
  #pv.rot90 .frame,#pv.rot270 .frame{width:100%;height:100%}
  #pv.rot90 #pvImg,#pv.rot270 #pvImg{width:100%;height:100%;max-width:none;max-height:none;
   margin-left:0;object-fit:contain}
+ /* 手机端双击图片：竖屏隐藏角标/左右按钮/滚动条但保留底栏；旋转态(90/270)连底栏一起隐藏 */
+ #pv.quiet .bwrap #pvTitle,#pv.quiet .bwrap #pvId,#pv.quiet .bwrap #pvIdx,
+ #pv.quiet .bwrap #pvX,#pv.quiet .pvn,#pv.quiet .pvscroll{display:none!important}
+ #pv.rot90.quiet .foot,#pv.rot270.quiet .foot{display:none!important}
+ /* 手机端：移除底栏标签选中/悬停/点击时的圆角矩形背景，只保留文字和图标高亮 */
+ .nav a,.nav a.on,.nav a:hover,.nav a:active,
+ html.theme-dark .nav a.on,html.theme-dark .nav a:hover,html.theme-dark .nav a:active{background:transparent}
+ /* 去掉 WebView 点击链接时默认的灰色圆角高亮块 */
+ .nav a{-webkit-tap-highlight-color:transparent}
+}
+/* 全局悬浮魔术师按钮：所有面板可用；预览打开时隐藏（预览内已有魔术师按钮） */
+/* 电脑端魔术师按钮：侧栏标签栏下方，圆角矩形整行 */
+#magicFab{width:100%;flex:none;margin-top:0;padding:10px 12px 10px 23px;border:0;border-radius:9px;
+ background:var(--brand);color:#fff;display:flex;align-items:center;gap:10px;
+ font-size:14px;cursor:pointer;text-align:left;
+ box-shadow:0 2px 8px rgba(74,99,216,.22);-webkit-tap-highlight-color:transparent}
+#magicFab svg{width:17px;height:17px;flex:none;fill:none;stroke:currentColor;stroke-width:1.8;stroke-linecap:round;stroke-linejoin:round}
+#magicFab:hover{background:#3f56c6}
+#magicFab:disabled{opacity:.6;cursor:default}
+body.pv-open #magicFab{display:none}
+#mfCfm{position:fixed;inset:0;z-index:10000;display:none;align-items:center;
+ justify-content:center;padding:18px;background:rgba(20,24,30,.55)}
+#mfCfm .cfmcard{background:#fff;border-radius:12px;width:100%;max-width:340px;
+ padding:18px 18px 16px;box-shadow:0 10px 30px rgba(0,0,0,.25)}
+#mfCfm .cfmt{font-size:15px;font-weight:650;color:#1f2328;margin-bottom:8px}
+#mfCfm .cfmd{font-size:13px;line-height:1.6;color:#4a5361;overflow-wrap:anywhere}
+#mfCfm .cfmact{display:flex;justify-content:flex-end;gap:8px;margin-top:16px}
+#mfCfm .cfmact button{padding:7px 14px;border-radius:8px;border:1px solid var(--line);
+ background:#fff;color:var(--ink);font-size:13px;cursor:pointer}
+#mfCfm .cfmact button.danger{background:#d92d20;border-color:#d92d20;color:#fff}
+html.theme-dark #mfCfm .cfmcard{background:#161b22}
+html.theme-dark #mfCfm .cfmt{color:var(--ink)}
+html.theme-dark #mfCfm .cfmd{color:var(--muted)}
+html.theme-dark #mfCfm .cfmact button{background:#21262d;border-color:#30363d;color:var(--ink)}
+html.theme-dark #mfCfm .cfmact button.danger{background:#d92d20;border-color:#d92d20;color:#fff}
+@media(max-width:900px){
+ #magicFab{position:fixed;right:14px;bottom:calc(70px + env(safe-area-inset-bottom,0px));z-index:150;
+  width:46px;height:46px;margin:0;padding:0;border-radius:50%;justify-content:center;
+  box-shadow:0 4px 16px rgba(31,35,40,.22)}
+ #magicFab svg{width:24px;height:24px}
+ #magicFab .mfab-t{display:none}
 }
 </style></head><body><div class="layout">
+<div class="leftcol">
 <aside class="side">
-<div class="brand"><img src="$base/_icon" alt=""><b>$title</b></div>
+<div class="brand"><img src="$base/_brand" alt=""><b>$title · 燃图</b></div>
 <nav class="nav" id="nav">
-<a data-p="run" class="on" title="概览"><svg viewBox="0 0 24 24"><rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="7" rx="1.5"/><rect x="3" y="14" width="7" height="7" rx="1.5"/><rect x="14" y="14" width="7" height="7" rx="1.5"/></svg>概览</a>
-<a data-p="api" title="接口列表"><svg viewBox="0 0 24 24"><path d="M4 6h16M4 12h16M4 18h16"/><circle cx="7" cy="6" r="1.4" fill="currentColor" stroke="none"/><circle cx="7" cy="12" r="1.4" fill="currentColor" stroke="none"/><circle cx="7" cy="18" r="1.4" fill="currentColor" stroke="none"/></svg>接口列表</a>
-<a data-p="wall" title="壁纸采集"><svg viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="2"/><circle cx="8.5" cy="9.5" r="1.6"/><path d="M4 17l5-5 4 3 3-3 4 4"/></svg>壁纸采集</a>
-<a data-p="zip" title="图片压缩"><svg viewBox="0 0 24 24"><path d="m12 3 9 5-9 5-9-5 9-5Z"/><path d="m3 13 9 5 9-5"/><path d="m3 17 9 5 9-5"/></svg>图片压缩</a>
-<a data-p="set" title="设置"><svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="3.2"/><path d="M19.4 15a1.7 1.7 0 0 0 .34 1.88l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.7 1.7 0 0 0-1.88-.34 1.7 1.7 0 0 0-1.03 1.56V21a2 2 0 1 1-4 0v-.09A1.7 1.7 0 0 0 8.94 19.3a1.7 1.7 0 0 0-1.88.34l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06A1.7 1.7 0 0 0 4.57 15a1.7 1.7 0 0 0-1.56-1.03H3a2 2 0 1 1 0-4h.09A1.7 1.7 0 0 0 4.7 8.94a1.7 1.7 0 0 0-.34-1.88l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06A1.7 1.7 0 0 0 9 4.57a1.7 1.7 0 0 0 1.03-1.56V3a2 2 0 1 1 4 0v.09A1.7 1.7 0 0 0 15.06 4.7a1.7 1.7 0 0 0 1.88-.34l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06A1.7 1.7 0 0 0 19.43 9v.09A1.7 1.7 0 0 0 21 10.12h.09a2 2 0 1 1 0 4H21a1.7 1.7 0 0 0-1.56 1.03z"/></svg>设置</a>
-<a data-p="help" title="使用说明"><svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M9.6 9.2a2.5 2.5 0 1 1 3.9 2.1c-.9.6-1.5 1.1-1.5 2.2"/><path d="M12 17.2h.01" stroke-width="2.4"/></svg>使用说明</a>
+<a data-p="run" class="on" title="概览"><svg viewBox="0 0 24 24" style="stroke-width:1.5"><path stroke-linecap="round" stroke-linejoin="round" d="M3.75 6A2.25 2.25 0 0 1 6 3.75h2.25A2.25 2.25 0 0 1 10.5 6v2.25a2.25 2.25 0 0 1-2.25 2.25H6a2.25 2.25 0 0 1-2.25-2.25V6ZM3.75 15.75A2.25 2.25 0 0 1 6 13.5h2.25a2.25 2.25 0 0 1 2.25 2.25V18a2.25 2.25 0 0 1-2.25 2.25H6A2.25 2.25 0 0 1 3.75 18v-2.25ZM13.5 6a2.25 2.25 0 0 1 2.25-2.25H18A2.25 2.25 0 0 1 20.25 6v2.25A2.25 2.25 0 0 1 18 10.5h-2.25a2.25 2.25 0 0 1-2.25-2.25V6ZM13.5 15.75a2.25 2.25 0 0 1 2.25-2.25H18a2.25 2.25 0 0 1 2.25 2.25V18A2.25 2.25 0 0 1 18 20.25h-2.25A2.25 2.25 0 0 1 13.5 18v-2.25Z"/></svg><svg class="ico-f" viewBox="0 0 24 24"><path fill-rule="evenodd" d="M3 6a3 3 0 0 1 3-3h2.25a3 3 0 0 1 3 3v2.25a3 3 0 0 1-3 3H6a3 3 0 0 1-3-3V6Zm9.75 0a3 3 0 0 1 3-3H18a3 3 0 0 1 3 3v2.25a3 3 0 0 1-3 3h-2.25a3 3 0 0 1-3-3V6ZM3 15.75a3 3 0 0 1 3-3h2.25a3 3 0 0 1 3 3V18a3 3 0 0 1-3 3H6a3 3 0 0 1-3-3v-2.25Zm9.75 0a3 3 0 0 1 3-3H18a3 3 0 0 1 3 3V18a3 3 0 0 1-3 3h-2.25a3 3 0 0 1-3-3v-2.25Z" clip-rule="evenodd"/></svg>概览</a>
+<a data-p="api" title="接口列表"><svg viewBox="0 0 24 24" style="stroke-width:1.5"><path stroke-linecap="round" stroke-linejoin="round" d="M3.75 12h16.5m-16.5 3.75h16.5M3.75 19.5h16.5M5.625 4.5h12.75a1.875 1.875 0 0 1 0 3.75H5.625a1.875 1.875 0 0 1 0-3.75Z"/></svg><svg class="ico-f" viewBox="0 0 24 24"><path d="M5.625 3.75a2.625 2.625 0 1 0 0 5.25h12.75a2.625 2.625 0 0 0 0-5.25H5.625ZM3.75 11.25a.75.75 0 0 0 0 1.5h16.5a.75.75 0 0 0 0-1.5H3.75ZM3 15.75a.75.75 0 0 1 .75-.75h16.5a.75.75 0 0 1 0 1.5H3.75a.75.75 0 0 1-.75-.75ZM3.75 18.75a.75.75 0 0 0 0 1.5h16.5a.75.75 0 0 0 0-1.5H3.75Z"/></svg>接口列表</a>
+<a data-p="wall" title="壁纸采集"><svg viewBox="0 0 24 24" style="stroke-width:1.5"><path stroke-linecap="round" stroke-linejoin="round" d="m2.25 15.75 5.159-5.159a2.25 2.25 0 0 1 3.182 0l5.159 5.159m-1.5-1.5 1.409-1.409a2.25 2.25 0 0 1 3.182 0l2.909 2.909m-18 3.75h16.5a1.5 1.5 0 0 0 1.5-1.5V6a1.5 1.5 0 0 0-1.5-1.5H3.75A1.5 1.5 0 0 0 2.25 6v12a1.5 1.5 0 0 0 1.5 1.5Zm10.5-11.25h.008v.008h-.008V8.25Zm.375 0a.375.375 0 1 1-.75 0 .375.375 0 0 1 .75 0Z"/></svg><svg class="ico-f" viewBox="0 0 24 24"><path fill-rule="evenodd" d="M1.5 6a2.25 2.25 0 0 1 2.25-2.25h16.5A2.25 2.25 0 0 1 22.5 6v12a2.25 2.25 0 0 1-2.25 2.25H3.75A2.25 2.25 0 0 1 1.5 18V6ZM3 16.06V18c0 .414.336.75.75.75h16.5A.75.75 0 0 0 21 18v-1.94l-2.69-2.689a1.5 1.5 0 0 0-2.12 0l-.88.879.97.97a.75.75 0 1 1-1.06 1.06l-5.16-5.159a1.5 1.5 0 0 0-2.12 0L3 16.061Zm10.125-7.81a1.125 1.125 0 1 1 2.25 0 1.125 1.125 0 0 1-2.25 0Z" clip-rule="evenodd"/></svg>壁纸采集</a>
+<a data-p="zip" title="图片压缩"><svg viewBox="0 0 24 24" style="stroke-width:1.5"><path stroke-linecap="round" stroke-linejoin="round" d="m20.25 7.5-.625 10.632a2.25 2.25 0 0 1-2.247 2.118H6.622a2.25 2.25 0 0 1-2.247-2.118L3.75 7.5m8.25 3v6.75m0 0-3-3m3 3 3-3M3.375 7.5h17.25c.621 0 1.125-.504 1.125-1.125v-1.5c0-.621-.504-1.125-1.125-1.125H3.375c-.621 0-1.125.504-1.125 1.125v1.5c0 .621.504 1.125 1.125 1.125Z"/></svg><svg class="ico-f" viewBox="0 0 24 24"><path d="M3.375 3C2.339 3 1.5 3.84 1.5 4.875v.75c0 1.036.84 1.875 1.875 1.875h17.25c1.035 0 1.875-.84 1.875-1.875v-.75C22.5 3.839 21.66 3 20.625 3H3.375Z"/><path fill-rule="evenodd" d="m3.087 9 .54 9.176A3 3 0 0 0 6.62 21h10.757a3 3 0 0 0 2.995-2.824L20.913 9H3.087ZM12 10.5a.75.75 0 0 1 .75.75v4.94l1.72-1.72a.75.75 0 1 1 1.06 1.06l-3 3a.75.75 0 0 1-1.06 0l-3-3a.75.75 0 1 1 1.06-1.06l1.72 1.72v-4.94a.75.75 0 0 1 .75-.75Z" clip-rule="evenodd"/></svg>图片压缩</a>
+<a data-p="set" title="设置"><svg viewBox="0 0 24 24" style="stroke-width:1.5"><path stroke-linecap="round" stroke-linejoin="round" d="M9.594 3.94c.09-.542.56-.94 1.11-.94h2.593c.55 0 1.02.398 1.11.94l.213 1.281c.063.374.313.686.645.87.074.04.147.083.22.127.325.196.72.257 1.075.124l1.217-.456a1.125 1.125 0 0 1 1.37.49l1.296 2.247a1.125 1.125 0 0 1-.26 1.431l-1.003.827c-.293.241-.438.613-.43.992a7.723 7.723 0 0 1 0 .255c-.008.378.137.75.43.991l1.004.827c.424.35.534.955.26 1.43l-1.298 2.247a1.125 1.125 0 0 1-1.369.491l-1.217-.456c-.355-.133-.75-.072-1.076.124a6.47 6.47 0 0 1-.22.128c-.331.183-.581.495-.644.869l-.213 1.281c-.09.543-.56.94-1.11.94h-2.594c-.55 0-1.019-.398-1.11-.94l-.213-1.281c-.062-.374-.312-.686-.644-.87a6.52 6.52 0 0 1-.22-.127c-.325-.196-.72-.257-1.076-.124l-1.217.456a1.125 1.125 0 0 1-1.369-.49l-1.297-2.247a1.125 1.125 0 0 1 .26-1.431l1.004-.827c.292-.24.437-.613.43-.991a6.932 6.932 0 0 1 0-.255c.007-.38-.138-.751-.43-.992l-1.004-.827a1.125 1.125 0 0 1-.26-1.43l1.297-2.247a1.125 1.125 0 0 1 1.37-.491l1.216.456c.356.133.751.072 1.076-.124.072-.044.146-.086.22-.128.332-.183.582-.495.644-.869l.214-1.28Z"/><path stroke-linecap="round" stroke-linejoin="round" d="M15 12a3 3 0 1 1-6 0 3 3 0 0 1 6 0Z"/></svg><svg class="ico-f" viewBox="0 0 24 24"><path fill-rule="evenodd" d="M11.078 2.25c-.917 0-1.699.663-1.85 1.567L9.05 4.889c-.02.12-.115.26-.297.348a7.493 7.493 0 0 0-.986.57c-.166.115-.334.126-.45.083L6.3 5.508a1.875 1.875 0 0 0-2.282.819l-.922 1.597a1.875 1.875 0 0 0 .432 2.385l.84.692c.095.078.17.229.154.43a7.598 7.598 0 0 0 0 1.139c.015.2-.059.352-.153.43l-.841.692a1.875 1.875 0 0 0-.432 2.385l.922 1.597a1.875 1.875 0 0 0 2.282.818l1.019-.382c.115-.043.283-.031.45.082.312.214.641.405.985.57.182.088.277.228.297.35l.178 1.071c.151.904.933 1.567 1.85 1.567h1.844c.916 0 1.699-.663 1.85-1.567l.178-1.072c.02-.12.114-.26.297-.349.344-.165.673-.356.985-.57.167-.114.335-.125.45-.082l1.02.382a1.875 1.875 0 0 0 2.28-.819l.923-1.597a1.875 1.875 0 0 0-.432-2.385l-.84-.692c-.095-.078-.17-.229-.154-.43a7.614 7.614 0 0 0 0-1.139c-.016-.2.059-.352.153-.43l.84-.692c.708-.582.891-1.59.433-2.385l-.922-1.597a1.875 1.875 0 0 0-2.282-.818l-1.02.382c-.114.043-.282.031-.449-.083a7.49 7.49 0 0 0-.985-.57c-.183-.087-.277-.227-.297-.348l-.179-1.072a1.875 1.875 0 0 0-1.85-1.567h-1.843ZM12 15.75a3.75 3.75 0 1 0 0-7.5 3.75 3.75 0 0 0 0 7.5Z" clip-rule="evenodd"/></svg>设置</a>
+<a data-p="help" title="使用说明"><svg viewBox="0 0 24 24" style="stroke-width:1.5"><path stroke-linecap="round" stroke-linejoin="round" d="M9.879 7.519c1.171-1.025 3.071-1.025 4.242 0 1.172 1.025 1.172 2.687 0 3.712-.203.179-.43.326-.67.442-.745.361-1.45.999-1.45 1.827v.75M21 12a9 9 0 1 1-18 0 9 9 0 0 1 18 0Zm-9 5.25h.008v.008H12v-.008Z"/></svg><svg class="ico-f" viewBox="0 0 24 24"><path fill-rule="evenodd" d="M2.25 12c0-5.385 4.365-9.75 9.75-9.75s9.75 4.365 9.75 9.75-4.365 9.75-9.75 9.75S2.25 17.385 2.25 12Zm11.378-3.917c-.89-.777-2.366-.777-3.255 0a.75.75 0 0 1-.988-1.129c1.454-1.272 3.776-1.272 5.23 0 1.513 1.324 1.513 3.518 0 4.842a3.75 3.75 0 0 1-.837.552c-.676.328-1.028.774-1.028 1.152v.75a.75.75 0 0 1-1.5 0v-.75c0-1.279 1.06-2.107 1.875-2.502.182-.088.351-.199.503-.331.83-.727.83-1.857 0-2.584ZM12 18a.75.75 0 1 0 0-1.5.75.75 0 0 0 0 1.5Z" clip-rule="evenodd"/></svg>使用说明</a>
 </nav>
 </aside>
+<button id="magicFab" type="button" title="魔术师"></button>
+</div>
 <main class="main">
 <section class="panel on" id="panel-run">
 <div class="card c-run"><h2>运行状态</h2><div class="card-body"><div class="stats">
@@ -2920,7 +3619,7 @@ html.theme-dark #pv.full .foot #pvDel,html.theme-dark #pv.full .foot #pvDel:hove
 </section>
 
 <section class="panel" id="panel-set">
-<div class="card c-set"><h2>设置</h2><div class="card-body">
+<div class="card c-set"><h2>设置<button id="themeIcon" class="theme-icon" type="button" title="主题：跟随系统（点击切换）"><svg viewBox="0 0 24 24"><path d="M12 8a2.83 2.83 0 0 0 4 4 4 4 0 1 1-4-4"/><path d="M12 2v2"/><path d="M12 20v2"/><path d="m4.9 4.9 1.4 1.4"/><path d="m17.7 17.7 1.4 1.4"/><path d="M2 12h2"/><path d="M20 12h2"/><path d="m6.3 17.7-1.4 1.4"/><path d="m19.1 4.9-1.4 1.4"/></svg></button></h2><div class="card-body">
 <div class="grid theme-grid">
 <div class="sm"><label for="f_port">服务端口</label><input id="f_port" type="number" min="1024" max="65535" value="$port"></div>
 <div class="grow"><label for="f_root">图片根目录（留空=自动使用已授权目录）</label>
@@ -2935,10 +3634,7 @@ html.theme-dark #pv.full .foot #pvDel,html.theme-dark #pv.full .foot #pvDel:hove
 <div id="msg"></div>
 <div class="cleanup-row" style="margin-top:14px"><label>清理自传图副本<input type="checkbox" id="f_cleanup_uploads"$cupchecked></label>
 <span class="kv">开启后，删除自传图或点魔术师时会按内容指纹同步清理其他目录里的相同图片（关闭时只清理采集图）</span></div>
-<div class="theme-row"><label>主题模式</label>
-<div class="tset" id="f_theme" data-v="auto"><div class="tcur" id="f_theme_cur">跟随系统</div>
-<div class="topts"><div class="topt" data-v="auto">跟随系统</div>
-<div class="topt" data-v="light">浅色</div><div class="topt" data-v="dark">深色</div></div></div></div>
+<details class="m-help" id="mhelp"><summary>使用说明</summary><div class="help-body" id="mhelpbody"></div></details>
 </div></div>
 </section>
 
@@ -3038,7 +3734,7 @@ html.theme-dark #pv.full .foot #pvDel,html.theme-dark #pv.full .foot #pvDel:hove
 <div class="grid eqrow">
 <div><label for="z_name">任务名称</label><input id="z_name" type="text" placeholder="例如 每日压缩壁纸"></div>
 <div class="zpath"><label for="z_src">源目录</label><input id="z_src" type="text" value="/vol2/1000/Media/Wallhaven" placeholder="绝对路径"></div>
-<div class="zpath"><label for="z_backup">备份目录</label><input id="z_backup" type="text" value="/vol2/1000/Media/Image/Wall-Backup" placeholder="绝对路径"></div>
+<div class="zpath"><label for="z_backup">备份目录<span class="hint">留空则不备份</span></label><input id="z_backup" type="text" value="/vol2/1000/Media/Image/Wall-Backup" placeholder="留空则不备份"></div>
 <div><label for="z_enabled">状态</label><select id="z_enabled"><option value="1">启用</option><option value="0">停用</option></select></div>
 </div>
 <div class="sec">压缩规则</div>
@@ -3049,9 +3745,10 @@ html.theme-dark #pv.full .foot #pvDel,html.theme-dark #pv.full .foot #pvDel:hove
 <div class="eq"><label for="z_qmin">质量下限<span class="hint">底线</span></label><input id="z_qmin" type="number" min="1" max="100" value="85"></div>
 </div>
 <div class="opts" style="margin-top:12px">
-<label><input type="checkbox" id="z_tojpg" checked>非 JPG 转 JPG</label>
+<label><input type="checkbox" id="z_tojpg" checked>统一转JPG</label>
 <label><input type="checkbox" id="z_rec">包含子目录</label>
-<label><input type="checkbox" id="z_fullbackup">全量备份</label>
+<label><input type="checkbox" id="z_fullbackup" onchange="if(this.checked)document.getElementById('z_dedupbackup').checked=false">全量备份</label>
+<label><input type="checkbox" id="z_dedupbackup" onchange="if(this.checked)document.getElementById('z_fullbackup').checked=false">去重备份</label>
 </div>
 <div class="sec">循环模式</div>
 <div class="sched">
@@ -3081,16 +3778,21 @@ html.theme-dark #pv.full .foot #pvDel,html.theme-dark #pv.full .foot #pvDel:hove
 <div class="card c-help"><div id="helpbox"><div class="help-summary">使用说明</div><div class="help-body">
 <p class="meta"><b>新增接口</b>：图库里新建子文件夹并放入图片，最多等 $ttl 秒自动生效；结构为 <code>分类名/*.jpg</code>，接口名不区分大小写。</p>
 <p class="meta"><b>缓存</b>：只缓存目录扫描结果 $ttl 秒，不缓存图片；采集、压缩、删图会自动更新，外部改动后点「立即刷新」即时生效。</p>
-<p class="meta"><b>复制地址</b>：给出随机接口，跟随当前域名/IP，端口固定为 $port，可直接外链；网关地址 <code>$gwurl</code> 仅登录态可用。</p>
-<p class="meta"><b>打开看看</b>：按下载时间由近到远看图、可滑动切换，左下角显示图片 ID（自传图为文件名前 6 位）；「删除」会拉黑并同步清掉其他目录的同 ID 副本；「魔术师」全局清理所有目录和备份目录中已拉黑的采集图，任务运行中会暂缓。</p>
+<p class="meta"><b>随机图 API</b>：给出随机接口，跟随当前域名/IP，端口固定为 $port，可直接外链；网关地址 <code>$gwurl</code> 仅登录态可用。</p>
+<p class="meta"><b>顺序图 API</b>：按下载顺序轮流返回图片，每次请求自动返回下一张、不重复，适合电视/轮播自动换图；每点一次复制会生成一个专属地址，不同设备各用一个地址、计数互不干扰，进度保存在服务端；地址生成后 48 小时内未使用、或连续 30 天未使用会自动失效。</p>
+<p class="meta"><b>预览</b>：按下载时间由近到远看图、可滑动切换，左下角显示图片 ID（自传图为文件名前 6 位）；「删除」会拉黑并同步清掉其他目录的同 ID 副本；「魔术师」全局清理所有目录和备份目录中已拉黑的采集图，任务运行中会暂缓。</p>
 <p class="meta"><b>清理自传图</b>：设置里开启后，删除自传图或点魔术师时会按内容指纹同步清理其他目录里的相同自传图（采集图不受影响）；关闭时只清理采集图。</p>
-<p class="meta"><b>采集任务</b>：周几全不选=单次、勾选=每周定时；按接口顺序下载、只取原图，已下载 ID 记入 <code>downloaded.txt</code>（该文件只记录当前存在的图片，删图时自动移除对应 ID）；任务开始前自动补拉黑外部删除的图并清理其失效记录；无 API Key 时强制仅 SFW。</p>
-<p class="meta"><b>压缩任务</b>：源目录图片转 JPG，短边超限则缩小、体积超限则降质，原图备份一次；采集图备份时同步登记进备份目录的 <code>downloaded.txt</code>（索引=该目录现存图片，删图时自动移除）。用系统 ffmpeg。源目录与备份目录需在应用权限中授权。</p>
+<p class="meta"><b>采集任务</b>：周几全不选=单次、勾选=每周定时；按接口顺序下载、只取原图，已下载 ID 记入 <code>imageid.list.txt</code>（该文件只记录当前存在的图片，删图时自动移除对应 ID）；任务开始前自动补拉黑外部删除的图并清理其失效记录；无 API Key 时强制仅 SFW。</p>
+<p class="meta"><b>压缩任务</b>：源目录图片转 JPG，短边超限则缩小、体积超限则降质，填写备份目录则原图备份一次（留空则不备份）；采集图备份时同步登记进备份目录的 <code>imageid.list.txt</code>（索引=该目录现存图片，删图时自动移除）。用系统 ffmpeg。源目录与备份目录需在应用权限中授权。</p>
 <p class="meta"><b>一致性体检</b>：设置页可只读检查黑名单、下载记录与图片文件的偏差，不改动任何文件。</p>
 <p class="meta">接口 <a href="$base/_apis">/_apis</a> · 健康检查 <a href="$base/_health">/_health</a></p>
 </div></div></div>
 </section>
 </main></div>
+<div id="mfCfm" class="cfm" style="display:none"><div class="cfmcard">
+<div class="cfmt" id="mfCfmt"></div><div class="cfmd" id="mfCfmd"></div>
+<div class="cfmact"><button id="mfNo" type="button">取消</button>
+<button id="mfYes" class="danger" type="button">开始</button></div></div></div>
 <script>
 var BASE='$base', GATEWAY=$gateway, DIRECT='$direct', PORT=$port, CLEANUP_UPLOADS=$cleanupuploads;
 var TDEF=$tdef, CDEF=$cdef;
@@ -3111,7 +3813,12 @@ function switchTab(p){
   })(navs[i]);
   var last='run';try{last=localStorage.getItem('ranpix_tab')||'run'}catch(e){}
   if(!document.getElementById('panel-'+last))last='run';
+  /* 手机端已取消独立「使用说明」标签，历史记录里停在 help 的回落到设置页 */
+  if(last==='help'&&window.matchMedia&&window.matchMedia('(max-width:900px)').matches)last='set';
   switchTab(last);
+  /* 设置页折叠的「使用说明」复用独立面板正文，避免两处维护同一份文案 */
+  var hs=document.querySelector('#panel-help .help-body'),hd=document.getElementById('mhelpbody');
+  if(hs&&hd)hd.innerHTML=hs.innerHTML;
 })();
 function msg(t,c){var e=document.getElementById('msg');e.textContent=t;e.className=c||'';}
 function gwUrl(p){return location.protocol+'//'+location.host+BASE+'/'+p;}
@@ -3131,18 +3838,32 @@ function directUrl(p){
    blocks target=_blank, so show the image in a lightbox inside this page.
    Gateway URL is tried first (same-origin, carries the App session); if it
    is rejected, fall back to the token-free LAN URL. */
-var pvEl=null,pvP='',pvStage=0,pvSeq=0,pvIdx=0,pvTotal=0,pvRot=0;
+var pvEl=null,pvP='',pvStage=0,pvSeq=0,pvIdx=0,pvTotal=0,pvRot=0,pvRotAnchor=-1;
 var PV_NOREMIND='ranpix_del_noremind';
-var PV_ICO_FS='<svg viewBox="0 0 24 24"><path d="M8 3H3v5M16 3h5v5M8 21H3v-5M16 21h5v-5"/></svg>',
- PV_ICO_FSEXIT='<svg viewBox="0 0 24 24"><path d="M3 8h5V3M21 8h-5V3M3 16h5v5M21 16h-5v5"/></svg>',
+var PV_ICO_FS='<svg viewBox="0 0 24 24"><path d="M3.75 3.75v4.5m0-4.5h4.5m-4.5 0L9 9M3.75 20.25v-4.5m0 4.5h4.5m-4.5 0L9 15M20.25 3.75h-4.5m4.5 0v4.5m0-4.5L15 9m5.25 11.25h-4.5m4.5 0v-4.5m0 4.5L15 15"/></svg>',
+ PV_ICO_FSEXIT='<svg viewBox="0 0 24 24"><path d="M9 9V4.5M9 9H4.5M9 9 3.75 3.75M9 15v4.5M9 15H4.5M9 15l-5.25 5.25M15 9h4.5M15 9V4.5M15 9l5.25-5.25M15 15h4.5M15 15v4.5m0-4.5 5.25 5.25"/></svg>',
  PV_ICO_X='<svg viewBox="0 0 24 24"><path d="M6 6l12 12M18 6L6 18"/></svg>',
- PV_ICO_MAGIC='<svg viewBox="0 0 24 24"><g transform="translate(-1 1)"><path d="m12 2 1.9 6.1L20 10l-6.1 1.9L12 18l-1.9-6.1L4 10l6.1-1.9z"/><path d="M19 16v4M21 18h-4"/></g></svg>',
- PV_ICO_DEL='<svg viewBox="0 0 24 24"><path d="M4 7h16M10 11v6M14 11v6M5 7l1 13h12l1-13M9 7V4h6v3"/></svg>',
+ PV_ICO_MAGIC='<svg viewBox="0 0 24 24"><path d="M9.813 15.904 9 18.75l-.813-2.846a4.5 4.5 0 0 0-3.09-3.09L2.25 12l2.846-.813a4.5 4.5 0 0 0 3.09-3.09L9 5.25l.813 2.846a4.5 4.5 0 0 0 3.09 3.09L15.75 12l-2.846.813a4.5 4.5 0 0 0-3.09 3.09ZM18.259 8.715 18 9.75l-.259-1.035a3.375 3.375 0 0 0-2.455-2.456L14.25 6l1.036-.259a3.375 3.375 0 0 0 2.455-2.456L18 2.25l.259 1.035a3.375 3.375 0 0 0 2.456 2.456L21.75 6l-1.035.259a3.375 3.375 0 0 0-2.456 2.456ZM16.894 20.567 16.5 21.75l-.394-1.183a2.25 2.25 0 0 0-1.423-1.423L13.5 18.75l1.183-.394a2.25 2.25 0 0 0 1.423-1.423l.394-1.183.394 1.183a2.25 2.25 0 0 0 1.423 1.423l1.183.394-1.183.394a2.25 2.25 0 0 0-1.423 1.423Z"/></svg>',
+ PV_ICO_DEL='<svg viewBox="0 0 24 24"><path d="m14.74 9-.346 9m-4.788 0L9.26 9m9.968-3.21c.342.052.682.107 1.022.166m-1.022-.165L18.16 19.673a2.25 2.25 0 0 1-2.244 2.077H8.084a2.25 2.25 0 0 1-2.244-2.077L4.772 5.79m14.456 0a48.108 48.108 0 0 0-3.478-.397m-12 .562c.34-.059.68-.114 1.022-.165m0 0a48.11 48.11 0 0 1 3.478-.397m7.5 0v-.916c0-1.18-.91-2.164-2.09-2.201a51.964 51.964 0 0 0-3.32 0c-1.18.037-2.09 1.022-2.09 2.201v.916m7.5 0a48.667 48.667 0 0 0-7.5 0"/></svg>',
  PV_ICO_PREV='<svg viewBox="0 0 24 24"><path d="M15 5l-7 7 7 7"/></svg>',
  PV_ICO_NEXT='<svg viewBox="0 0 24 24"><path d="M9 5l7 7-7 7"/></svg>',
- PV_ICO_ROT='<svg viewBox="0 0 24 24" style="fill:currentColor;stroke:none"><path d="M17.65 6.35A7.958 7.958 0 0 0 12 4c-4.42 0-7.99 3.58-7.99 8s3.57 8 7.99 8c3.73 0 6.84-2.55 7.73-6h-2.08A5.99 5.99 0 0 1 12 18c-3.31 0-6-2.69-6-6s2.69-6 6-6c1.66 0 3.14.69 4.22 1.78L13 11h7V4l-2.35 2.35z"/></svg>',
- PV_ICO_ROT_CCW='<svg viewBox="0 0 24 24" style="fill:currentColor;stroke:none"><path d="M12 5V1L7 6l5 5V7c3.31 0 6 2.69 6 6s-2.69 6-6 6-6-2.69-6-6H4c0 4.42 3.58 8 8 8s8-3.58 8-8-3.58-8-8-8z"/></svg>';
-function pvClose(){if(pvEl&&pvEl.parentNode){pvEl.parentNode.removeChild(pvEl)}pvEl=null;pvRot=0;}
+ PV_ICO_ROT='<svg viewBox="0 0 24 24"><path d="m15 15 6-6m0 0-6-6m6 6H9a6 6 0 0 0 0 12h3"/></svg>',
+ PV_ICO_ROT_CCW='<svg viewBox="0 0 24 24"><path d="M9 15 3 9m0 0 6-6M3 9h12a6 6 0 0 1 0 12h-3"/></svg>';
+ PV_ICO_SAVE='<svg viewBox="0 0 24 24"><path d="m4.5 12.75 6 6 9-13.5"/></svg>';
+PV_ICO_MOVE='<svg viewBox="0 0 24 24"><path d="M9 3.75H6.912a2.25 2.25 0 0 0-2.15 1.588L2.35 13.177a2.25 2.25 0 0 0-.1.661V18a2.25 2.25 0 0 0 2.25 2.25h15A2.25 2.25 0 0 0 21.75 18v-4.162c0-.224-.034-.447-.1-.661L19.24 5.338a2.25 2.25 0 0 0-2.15-1.588H15M2.25 13.5h3.86a2.25 2.25 0 0 1 2.012 1.244l.256.512a2.25 2.25 0 0 0 2.013 1.244h3.218a2.25 2.25 0 0 0 2.013-1.244l.256-.512a2.25 2.25 0 0 1 2.013-1.244h3.859M12 3v8.25m0 0-3-3m3 3 3-3"/></svg>';
+PV_ICO_INFO='<svg viewBox="0 0 24 24"><path d="M11.25 11.25l.041-.02a.75.75 0 0 1 1.063.852l-.708 2.836a.75.75 0 0 0 1.063.853l.041-.021M21 12a9 9 0 1 1-18 0 9 9 0 0 1 18 0Zm-9-3.75h.008v.008H12V8.25Z"/></svg>';
+var TICO_TOGGLE='<svg class="ai" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path fill-rule="evenodd" d="M2.25 12c0-5.385 4.365-9.75 9.75-9.75s9.75 4.365 9.75 9.75-4.365 9.75-9.75 9.75S2.25 17.385 2.25 12ZM9 8.25a.75.75 0 0 0-.75.75v6c0 .414.336.75.75.75h.75a.75.75 0 0 0 .75-.75V9a.75.75 0 0 0-.75-.75H9Zm5.25 0a.75.75 0 0 0-.75.75v6c0 .414.336.75.75.75H15a.75.75 0 0 0 .75-.75V9a.75.75 0 0 0-.75-.75h-.75Z" clip-rule="evenodd"/></svg>';
+var TICO_RUN='<svg class="ai" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path fill-rule="evenodd" d="M4.5 5.653c0-1.427 1.529-2.33 2.779-1.643l11.54 6.347c1.295.712 1.295 2.573 0 3.286L7.28 19.99c-1.25.687-2.779-.217-2.779-1.643V5.653Z" clip-rule="evenodd"/></svg>';
+var TICO_STOP='<svg class="ai" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path fill-rule="evenodd" d="M2.25 12c0-5.385 4.365-9.75 9.75-9.75s9.75 4.365 9.75 9.75-4.365 9.75-9.75 9.75S2.25 17.385 2.25 12Zm6-2.438c0-.724.588-1.312 1.313-1.312h4.874c.725 0 1.313.588 1.313 1.313v4.874c0 .725-.588 1.313-1.313 1.313H9.564a1.312 1.312 0 0 1-1.313-1.313V9.564Z" clip-rule="evenodd"/></svg>';
+var TICO_MINUS='<svg class="ai" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path fill-rule="evenodd" d="M12 2.25c-5.385 0-9.75 4.365-9.75 9.75s4.365 9.75 9.75 9.75 9.75-4.365 9.75-9.75S17.385 2.25 12 2.25Zm3 10.5a.75.75 0 0 0 0-1.5H9a.75.75 0 0 0 0 1.5h6Z" clip-rule="evenodd"/></svg>';
+var TICO_CHECK='<svg class="ai" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path fill-rule="evenodd" d="M2.25 12c0-5.385 4.365-9.75 9.75-9.75s9.75 4.365 9.75 9.75-4.365 9.75-9.75 9.75S2.25 17.385 2.25 12Zm13.36-1.814a.75.75 0 1 0-1.22-.872l-3.236 4.53L9.53 12.22a.75.75 0 0 0-1.06 1.06l2.25 2.25a.75.75 0 0 0 1.14-.094l3.75-5.25Z" clip-rule="evenodd"/></svg>';
+var TICO_CLOUDDL='<svg class="ai" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path fill-rule="evenodd" d="M10.5 3.75a6 6 0 0 0-5.98 6.496A5.25 5.25 0 0 0 6.75 20.25H18a4.5 4.5 0 0 0 2.206-8.423 3.75 3.75 0 0 0-4.133-4.303A6.001 6.001 0 0 0 10.5 3.75Zm2.25 6a.75.75 0 0 0-1.5 0v4.94l-1.72-1.72a.75.75 0 0 0-1.06 1.06l3 3a.75.75 0 0 0 1.06 0l3-3a.75.75 0 1 0-1.06-1.06l-1.72 1.72V9.75Z" clip-rule="evenodd"/></svg>';
+var TICO_EDIT='<svg class="ai" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M21.731 2.269a2.625 2.625 0 0 0-3.712 0l-1.157 1.157 3.712 3.712 1.157-1.157a2.625 2.625 0 0 0 0-3.712ZM19.513 8.199l-3.712-3.712-12.15 12.15a5.25 5.25 0 0 0-1.32 2.214l-.8 2.685a.75.75 0 0 0 .933.933l2.685-.8a5.25 5.25 0 0 0 2.214-1.32L19.513 8.2Z"/></svg>';
+var TICO_LOG='<svg class="ai" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path fill-rule="evenodd" d="M5.625 1.5c-1.036 0-1.875.84-1.875 1.875v17.25c0 1.035.84 1.875 1.875 1.875h12.75c1.035 0 1.875-.84 1.875-1.875V12.75A3.75 3.75 0 0 0 16.5 9h-1.875a1.875 1.875 0 0 1-1.875-1.875V5.25A3.75 3.75 0 0 0 9 1.5H5.625ZM7.5 15a.75.75 0 0 1 .75-.75h7.5a.75.75 0 0 1 0 1.5h-7.5A.75.75 0 0 1 7.5 15Zm.75 2.25a.75.75 0 0 0 0 1.5H12a.75.75 0 0 0 0-1.5H8.25Z" clip-rule="evenodd"/><path d="M12.971 1.816A5.23 5.23 0 0 1 14.25 5.25v1.875c0 .207.168.375.375.375H16.5a5.23 5.23 0 0 1 3.434 1.279 9.768 9.768 0 0 0-6.963-6.963Z"/></svg>';
+var TICO_DEL='<svg class="ai" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path fill-rule="evenodd" d="M16.5 4.478v.227a48.816 48.816 0 0 1 3.878.512.75.75 0 1 1-.256 1.478l-.209-.035-1.005 13.07a3 3 0 0 1-2.991 2.77H8.084a3 3 0 0 1-2.991-2.77L4.087 6.66l-.209.035a.75.75 0 0 1-.256-1.478A48.567 48.567 0 0 1 7.5 4.705v-.227c0-1.564 1.213-2.9 2.816-2.951a52.662 52.662 0 0 1 3.369 0c1.603.051 2.815 1.387 2.815 2.951Zm-6.136-1.452a51.196 51.196 0 0 1 3.273 0C14.39 3.05 15 3.684 15 4.478v.113a49.488 49.488 0 0 0-6 0v-.113c0-.794.609-1.428 1.364-1.452Zm-.355 5.945a.75.75 0 1 0-1.5.058l.347 9a.75.75 0 1 0 1.499-.058l-.346-9Zm5.48.058a.75.75 0 1 0-1.498-.058l-.347 9a.75.75 0 0 0 1.5.058l.345-9Z" clip-rule="evenodd"/></svg>';
+var TICO_PAUSE='<svg class="ai" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path fill-rule="evenodd" d="M6 3a1 1 0 0 1 1 1v16a1 1 0 1 1-2 0V4a1 1 0 0 1 1-1Zm12 0a1 1 0 0 1 1 1v16a1 1 0 1 1-2 0V4a1 1 0 0 1 1-1Z" clip-rule="evenodd"/></svg>';
+var TICO_PROGRESS='<svg class="ai" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path fill-rule="evenodd" d="M4.755 10.059a7.5 7.5 0 0 1 12.548-3.364l1.903 1.903h-3.183a.75.75 0 0 0 0 1.5h4.667a.75.75 0 0 0 .75-.75V4.356a.75.75 0 0 0-1.5 0v1.852l-1.88-1.88a9 9 0 0 0-15.052 4.037.75.75 0 0 0 1.457.346Zm10.49 3.882a7.5 7.5 0 0 1-12.548 3.364l-1.903-1.903h3.183a.75.75 0 0 0 0-1.5H3.33a.75.75 0 0 0-.75.75v4.292a.75.75 0 0 0 1.5 0v-1.852l1.88 1.88a9 9 0 0 0 15.052-4.037.75.75 0 0 0-1.457-.346Z" clip-rule="evenodd"/></svg>';
+function pvClose(){document.body.classList.remove('pv-open');if(pvEl&&pvEl.parentNode){pvEl.parentNode.removeChild(pvEl)}pvEl=null;pvRot=0;}
 /* 旋转后顶栏/底栏同宽：以底栏四按钮的实际宽度为准，避免两栏过宽 */
 function pvSyncRotBar(){
   if(!pvEl)return;
@@ -3222,6 +3943,7 @@ function pvSyncBadges(){
 /* 旋转图标：电脑端两按钮常驻、图标固定（累加±90）；手机端沿用三态（转后只留一个还原按钮） */
 function pvSyncRotIcons(){
   var cw=document.getElementById('pvRot'),ccw=document.getElementById('pvRotCcw');
+  var sv=document.getElementById('pvSaveRot');if(sv)sv.style.display=pvRot?'':'none';
   if(!cw||!ccw)return;
   var desktop=window.matchMedia&&window.matchMedia('(min-width:901px)').matches;
   if(desktop){
@@ -3229,17 +3951,16 @@ function pvSyncRotIcons(){
     ccw.innerHTML=PV_ICO_ROT_CCW;ccw.title='向左旋转90°';ccw.style.display='';
     return;
   }
-  if(pvRot===0){
-    cw.innerHTML=PV_ICO_ROT;cw.title='顺时针旋转';cw.style.display='';
-    ccw.innerHTML=PV_ICO_ROT_CCW;ccw.title='逆时针旋转';ccw.style.display='';
-  }else if(pvRot===90){
-    /* 顺时针后：顺时针按钮变逆时针图标用于还原，逆时针按钮隐藏 */
-    cw.innerHTML=PV_ICO_ROT_CCW;cw.title='还原旋转';cw.style.display='';
+  /* 手机端三态：未转两按钮都在；转后只留一个、图标换成反向箭头（点它还原） */
+  if(pvRot===90){
+    cw.innerHTML=PV_ICO_ROT_CCW;cw.title='还原方向';cw.style.display='';
     ccw.style.display='none';
-  }else{
-    /* 逆时针后：逆时针按钮变顺时针图标用于还原，顺时针按钮隐藏 */
-    ccw.innerHTML=PV_ICO_ROT;ccw.title='还原旋转';ccw.style.display='';
+  }else if(pvRot===270){
+    ccw.innerHTML=PV_ICO_ROT;ccw.title='还原方向';ccw.style.display='';
     cw.style.display='none';
+  }else{
+    cw.innerHTML=PV_ICO_ROT;cw.title='顺时针旋转90°';cw.style.display='';
+    ccw.innerHTML=PV_ICO_ROT_CCW;ccw.title='逆时针旋转90°';ccw.style.display='';
   }
 }
 /* 清除电脑端「只转图片」写入的内联样式，恢复常规布局 */
@@ -3303,21 +4024,137 @@ function pvApplyRot(){
   pvSyncRotIcons();
   setTimeout(function(){pvSyncScroll();pvSyncRotBar();pvSyncBadges();},0);
 }
-function pvRotate(dir){
-  var desktop=window.matchMedia&&window.matchMedia('(min-width:901px)').matches;
-  if(desktop){
-    /* 电脑端：每次累加±90°（dir 为 90/270，270 即 -90°），可连续转到 180/270 再回 0 */
-    pvRot=(pvRot+dir)%360;
-  }else{
-    /* 手机端：转一次后再点任一方向还原 */
-    pvRot=pvRot===0?dir:0;
+/* 保存方向：把当前预览图 (cat=pvP,i=pvIdx) 按停留角度物理旋转写回硬盘，
+   采集图会联动所有分类/备份副本。成功后重置 CSS 旋转并重新加载，避免视觉重复旋转。 */
+/* 移动到：弹出分类下拉，选目标后把当前图（仅这一张）移到该分类，
+   采集图的 imageid.list.txt 记录同步跟随，不当成删除。 */
+function pvJumpOpen(){
+  var box=document.getElementById('pvJumpBox');if(!box||!pvEl)return;
+  var inp=document.getElementById('pvJumpIn');
+  document.getElementById('pvJumpHint').textContent=pvTotal?('共 '+pvTotal+' 张，输入 1 到 '+pvTotal):'该分类暂无图片';
+  inp.value=pvTotal?String((pvIdx%pvTotal)+1):'1';
+  inp.min='1';inp.max=pvTotal?String(pvTotal):'1';
+  box.style.display='flex';
+  setTimeout(function(){try{inp.focus();inp.select();}catch(e){}},0);
+}
+function pvJumpDo(){
+  var box=document.getElementById('pvJumpBox'),inp=document.getElementById('pvJumpIn');
+  if(!box||!inp)return;
+  var n=parseInt(inp.value,10);
+  if(!pvTotal||!n||n<1||n>pvTotal){msg('请输入 1 到 '+pvTotal+' 之间的序号','warn');return;}
+  box.style.display='none';
+  pvIdx=n-1;pvRotAnchor=-1;pvLoad();
+}
+var pvInfoShownAt=0;  /* 信息卡片打开时刻：避免触发手势的合成 click 立刻关闭 */
+function pvInfoOpen(){
+  var box=document.getElementById('pvInfoBox'),body=document.getElementById('pvInfoBody');
+  if(!box||!body||!pvEl)return;
+  body.textContent='读取中…';box.style.display='flex';pvInfoShownAt=Date.now();
+  /* 卡片底边与左下角图片ID角标底边对齐（窗口/全屏角标偏移不同，按实测位置算） */
+  var card=box.querySelector('.cfmcard'),badge=document.getElementById('pvId');
+  if(card&&badge&&!pvRot&&badge.getBoundingClientRect().height>0){
+    var bb=box.getBoundingClientRect(),gb=badge.getBoundingClientRect();
+    card.style.marginBottom=Math.max(0,Math.round(bb.bottom-gb.bottom))+'px';
   }
+  fetch(BASE+'/_preview_info?cat='+encodeURIComponent(pvP)+'&i='+pvIdx+'&_='+Date.now())
+   .then(function(r){return r.json()}).then(function(j){
+     if(!j||!j.ok){body.textContent='无法读取图片信息';return;}
+     var kb=j.size?((j.size+1023)/1024):0;
+     var size=(kb>=1024?(kb/1024).toFixed(2)+' MB':kb.toFixed(0)+' KB');
+     var dim=(j.width&&j.height)?(j.width+' × '+j.height):'未知';
+    body.textContent='';
+    [j.name,'PX : '+dim,'SIZE : '+size].forEach(function(v){
+      var d=document.createElement('div');d.style.marginBottom='6px';
+       d.textContent=v;body.appendChild(d);
+     });
+   }).catch(function(){body.textContent='无法读取图片信息';});
+}
+function pvMoveOpen(){
+  var box=document.getElementById('pvMoveBox');if(!box||!pvEl)return;
+  var btn=document.getElementById('pvMove');if(btn.disabled)return;
+  fetch(BASE+'/_apis').then(function(r){return r.json()}).then(function(j){
+    if(!j||!j.ok&&!j.apis){msg('读取分类列表失败','warn');return;}
+    var set=document.getElementById('pvMoveSel'),opts=document.getElementById('pvMoveSelOpts'),cur=document.getElementById('pvMoveSelCur');
+    opts.innerHTML='';set.setAttribute('data-v','');cur.textContent='选择目标分类';set.classList.remove('open');
+    var names=Object.keys(j.apis||{}).map(function(k){return k.replace(/^[/]/,'');})
+      .filter(function(n){return n&&n!==pvP;}).sort();
+    if(!names.length){msg('没有其他分类可移动','warn');return;}
+    names.forEach(function(n){
+      var o=document.createElement('div');o.className='topt';o.setAttribute('data-v',n);
+      o.textContent='/'+n+' ('+(j.apis['/'+n]||0)+' 张)';
+      o.onclick=function(e){e.stopPropagation();set.setAttribute('data-v',n);cur.textContent=o.textContent;
+        var all=opts.querySelectorAll('.topt');for(var k=0;k<all.length;k++)all[k].classList.toggle('on',all[k]===o);
+        set.classList.remove('open');};
+      opts.appendChild(o);
+    });
+    box.style.display='flex';
+  }).catch(function(e){msg('读取分类列表失败：'+e,'warn')});
+}
+function pvMoveDo(){
+  var set=document.getElementById('pvMoveSel'),box=document.getElementById('pvMoveBox');
+  var target=set&&set.getAttribute('data-v');
+  if(!target){msg('请先选择目标分类','warn');return;}
+  var btn=document.getElementById('pvMove');
+  box.style.display='none';btn.disabled=true;
+  fetch(BASE+'/_image/move',{method:'POST',
+    headers:{'Content-Type':'application/x-www-form-urlencoded'},
+    body:'cat='+encodeURIComponent(pvP)+'&i='+pvIdx+'&to='+encodeURIComponent(target)})
+   .then(function(r){return r.json()}).then(function(j){
+     btn.disabled=false;
+     if(!j.ok){msg('移动失败：'+(j.error||'未知错误'),'warn');return;}
+     if(typeof j.total==='number')pvTotal=j.total;
+     else if(pvTotal>0)pvTotal=Math.max(0,pvTotal-1);
+     if(pvRotAnchor>=0){pvIdx=pvRotAnchor;pvRotAnchor=-1;}
+     else if(typeof j.new_index==='number')pvIdx=j.new_index;
+     pvRot=0;pvApplyRot();
+     pvLoad();
+     msg('已移动到 /'+j.to+'：'+j.moved);
+   }).catch(function(e){btn.disabled=false;msg('请求失败：'+e,'warn')});
+}
+function pvSaveRot(){
+  if(!pvEl||!pvRot)return;
+  var btn=document.getElementById('pvSaveRot');if(!btn||btn.disabled)return;
+  var deg=pvRot,beforeIdx=(pvRotAnchor>=0?pvRotAnchor:pvIdx);
+  var run=function(){
+    var old=btn.title||'保存方向';btn.disabled=true;btn.title='保存中…';
+    fetch(BASE+'/_image/rotate',{method:'POST',
+      headers:{'Content-Type':'application/x-www-form-urlencoded'},
+      body:'cat='+encodeURIComponent(pvP)+'&i='+pvIdx+'&deg='+deg})
+     .then(function(r){return r.json()}).then(function(j){
+       btn.disabled=false;btn.title=old;
+       if(!j.ok){msg('保存方向失败：'+(j.error||'未知错误'),'warn');return;}
+       /* 文件已按 deg 转好：mtime 变了会让它在「最近下载」里换位，
+          用后端返回的新下标定位回同一张图，避免「跳图」 */
+       if(typeof j.new_index==='number')pvIdx=j.new_index;
+       /* 记住旋转前的位置：旋转把 mtime 改成当前时间，图片在 mtime-desc 序列里跳到最前；
+          随后若移动这张图，应回到「旋转前那张图的下一张」，而不是物理序列的第一张。 */
+       pvRotAnchor=beforeIdx;
+       pvRot=0;pvApplyRot();
+       loadImgFresh();
+       msg('方向已保存到图片'+(j.rotated>1?('（含 '+j.rotated+' 个副本）'):'')+(j.failed&&j.failed.length?('，'+j.failed.length+' 个副本失败'):''));
+     }).catch(function(e){btn.disabled=false;btn.title=old;msg('请求失败：'+e,'warn')});
+  };
+  run();
+}
+/* 换一张带全新时间戳的 URL 强制浏览器取回磁盘上刚旋转过的文件 */
+function loadImgFresh(){
+  var img=document.getElementById('pvImg');if(!img)return;
+  pvStage=0;pvSeq++;var seq=pvSeq;
+  img.src=gwUrl(pvP)+'?order=recent&i='+pvIdx+'&_='+Date.now()+'-'+seq;
+}
+
+function pvRotate(dir){
+  /* 统一逻辑：点本方向进入该旋转态，可从另一方向直接切换，再点同一个还原。
+     旧版用 innerWidth>900 区分桌面累加：手机横持被误判成桌面，左转270后点右转
+     (270+90)%360=0，右转实际还原成未旋转，手势走错分支。 */
+  pvRot=(pvRot===dir)?0:dir;
   pvApplyRot();
 }
 /* 全屏看图：切换弹层铺满视口；按钮图标在「展开/收起」间切换 */
 function pvFullToggle(){
   if(!pvEl)return;
   var on=pvEl.classList.toggle('full');
+  pvEl.classList.remove('quiet');  /* 进出全屏时恢复悬浮元素，避免把沉浸态带出去 */
   var b=document.getElementById('pvFull');if(b){b.innerHTML=on?PV_ICO_FSEXIT:PV_ICO_FS;b.title=on?'退出全屏':'全屏';}
   if(pvRot)pvApplyRot();  /* 旋转态下内容区尺寸变了，重算图片 contain */
   setTimeout(function(){pvSyncScroll();pvSyncRotBar();pvSyncBadges();},0);
@@ -3336,6 +4173,7 @@ function pvSyncScroll(){
 function pvResetDel(){var b=document.getElementById('pvDel');if(b){b.disabled=false;b.innerHTML=PV_ICO_DEL;b.title='删除';}}
 function pvLoad(){
   pvResetDel();
+  var ib=document.getElementById('pvInfoBox');if(ib)ib.style.display='none';
   var img=document.getElementById('pvImg'),err=document.getElementById('pvErr');
   pvStage=0;err.style.display='none';img.style.display='';
   pvSeq++;
@@ -3362,8 +4200,8 @@ function pvFail(){
   img.style.display='none';err.style.display='block';
   err.textContent='图片加载失败。请在与 NAS 同一网络的浏览器中打开这个直连地址：'+directUrl(pvP);
 }
-function pvPrev(){pvIdx=Math.max(0,pvIdx-1);pvLoad();}
-function pvNext(){pvIdx++;pvLoad();}
+function pvPrev(){pvIdx=Math.max(0,pvIdx-1);pvRotAnchor=-1;pvLoad();}
+function pvNext(){pvIdx++;pvRotAnchor=-1;pvLoad();}
 /* 自定义确认框：支持「不再提醒」勾选，避免 WebView 原生 confirm 无法带选项 */
 function pvAsk(title,desc,showCheck,okText,onYes,danger){
   var box=document.getElementById('pvCfm');if(!box)return;
@@ -3385,7 +4223,8 @@ function pvAsk(title,desc,showCheck,okText,onYes,danger){
   };
 }
 function pvShow(p,n){
-  pvP=p;pvIdx=0;pvTotal=n||0;
+  document.body.classList.add('pv-open');
+  pvP=p;pvIdx=0;pvTotal=n||0;pvRotAnchor=-1;
   if(!pvEl){
     pvEl=document.createElement('div');pvEl.id='pv';
     pvEl.innerHTML='<div class="card">'+
@@ -3394,19 +4233,37 @@ function pvShow(p,n){
       '<div id="pvErr" class="err" style="display:none"></div></div>'+
       '<div class="pvscroll"><i></i></div>'+
       '<button id="pvX" type="button" title="关闭">'+PV_ICO_X+'</button>'+
-      '<span id="pvTitle"></span><span id="pvId" class="pvcount"></span><span id="pvIdx" class="pvcount"></span></div>'+
+      '<span id="pvTitle"></span><span id="pvId" class="pvcount"></span><span id="pvIdx" class="pvcount" title="点击跳转"></span></div>'+
       '<button id="pvNavPrev" class="pvn prev" type="button" title="上一张">'+PV_ICO_PREV+'</button>'+
       '<button id="pvNavNext" class="pvn next" type="button" title="下一张">'+PV_ICO_NEXT+'</button>'+
       '<div class="foot"><button id="pvMagic" type="button" title="魔术师">'+PV_ICO_MAGIC+'</button>'+
       '<button id="pvDel" class="danger" type="button" title="删除">'+PV_ICO_DEL+'</button>'+
       '<button id="pvRotCcw" type="button" title="逆时针旋转">'+PV_ICO_ROT_CCW+'</button>'+
       '<button id="pvRot" type="button" title="顺时针旋转">'+PV_ICO_ROT+'</button>'+
+      '<button id="pvMove" type="button" title="移动到">'+PV_ICO_MOVE+'</button>'+
+      '<button id="pvInfo" type="button" title="图片信息">'+PV_ICO_INFO+'</button>'+
+      '<button id="pvSaveRot" type="button" title="保存方向" style="display:none">'+PV_ICO_SAVE+'</button>'+
       '<button id="pvFull" type="button" title="全屏">'+PV_ICO_FS+'</button></div>'+
       '<div id="pvCfm" class="cfm" style="display:none"><div class="cfmcard">'+
       '<div class="cfmt" id="pvCfmt"></div><div class="cfmd" id="pvCfmd"></div>'+
       '<label class="cfmk" id="pvCfmk"><input type="checkbox" id="pvNoRemind">不再提醒</label>'+
       '<div class="cfmact"><button id="pvCfmNo" type="button">取消</button>'+
-      '<button id="pvCfmYes" class="danger" type="button">删除</button></div></div></div></div>';
+      '<button id="pvCfmYes" class="danger" type="button">删除</button></div></div></div>'+
+      '<div id="pvJumpBox" class="cfm" style="display:none"><div class="cfmcard">'+
+'<div class="cfmt">跳转到第几张</div>'+
+'<div class="cfmd" id="pvJumpHint"></div>'+
+'<input id="pvJumpIn" class="jnum" type="number" inputmode="numeric" min="1" step="1" placeholder="输入序号">'+
+'<div class="cfmact"><button id="pvJumpNo" type="button">取消</button>'+
+'<button id="pvJumpYes" type="button">跳转</button></div></div></div>'+
+'<div id="pvMoveBox" class="cfm" style="display:none"><div class="cfmcard">'+
+      '<div class="cfmt">移动到其他分类</div>'+
+      '<div class="mv-sel tset" id="pvMoveSel" data-v=""><div class="tcur" id="pvMoveSelCur">选择目标分类</div>'+
+      '<div class="topts" id="pvMoveSelOpts"></div></div>'+
+      '<div class="cfmact"><button id="pvMoveNo" type="button">取消</button>'+
+      '<button id="pvMoveYes" type="button">移动</button></div></div></div></div>'+
+'<div id="pvInfoBox" class="cfm" style="display:none"><div class="cfmcard">'+
+      '<div class="cfmd" id="pvInfoBody"></div>'+
+      '</div></div>';
     document.body.appendChild(pvEl);
     pvEl.addEventListener('click',function(e){if(e.target===pvEl)pvClose()});
     document.getElementById('pvX').onclick=function(e){e.stopPropagation();pvClose();};
@@ -3417,6 +4274,34 @@ function pvShow(p,n){
     document.getElementById('pvMagic').onclick=function(){pvMagic()};
     document.getElementById('pvRotCcw').onclick=function(){pvRotate(270)};
     document.getElementById('pvRot').onclick=function(){pvRotate(90)};
+    document.getElementById('pvSaveRot').onclick=function(){pvSaveRot()};
+    document.getElementById('pvMove').onclick=function(){pvMoveOpen()};
+    document.getElementById('pvInfo').onclick=function(e){e.stopPropagation();pvInfoOpen()};
+    document.getElementById('pvInfoBox').onclick=function(){if(Date.now()-pvInfoShownAt>350)this.style.display='none';};
+    /* 浮层是全屏覆盖层（z-index:10），会拦截图片区触摸；下滑关闭必须绑在浮层自身。
+       旋转态浮层不跟着转，按屏幕坐标判定即可；阈值比图片区略宽松。 */
+    var pvInfoBoxEl=document.getElementById('pvInfoBox'),ibTsX=0,ibTsY=0;
+    pvInfoBoxEl.addEventListener('touchstart',function(e){
+      if(e.touches.length===1){ibTsX=e.touches[0].clientX;ibTsY=e.touches[0].clientY;}
+    },{passive:true});
+    pvInfoBoxEl.addEventListener('touchend',function(e){
+      if(!e.changedTouches||e.changedTouches.length!==1)return;
+      var dx=e.changedTouches[0].clientX-ibTsX,dy=e.changedTouches[0].clientY-ibTsY;
+      /* 浮层关闭：左转/右转各一套（飞牛读不到屏幕方向，不用共用换算） */
+      var adx=Math.abs(dx),ady=Math.abs(dy),close=false;
+      if(pvRot===90){close=(dx<-40&&adx>=ady*0.8);}       /* 右转：实际左滑=视觉下滑 */
+      else if(pvRot===270){close=(dx>40&&adx>=ady*0.8);}  /* 左转：实际右滑=视觉下滑 */
+      else{close=(dy>40&&ady>=adx*0.8);}                  /* 未转：实际下滑 */
+      if(close){this.style.display='none';pvLastTapT=0;}
+    },{passive:true});
+    document.getElementById('pvIdx').onclick=function(e){e.stopPropagation();pvJumpOpen();};
+    document.getElementById('pvJumpNo').onclick=function(){document.getElementById('pvJumpBox').style.display='none';};
+    document.getElementById('pvJumpYes').onclick=function(){pvJumpDo();};
+    document.getElementById('pvJumpIn').onkeydown=function(e){if(e.key==='Enter'){e.preventDefault();pvJumpDo();}};
+    document.getElementById('pvMoveNo').onclick=function(){document.getElementById('pvMoveBox').style.display='none'};
+    document.getElementById('pvMoveYes').onclick=function(){pvMoveDo()};
+    document.getElementById('pvMoveSelCur').onclick=function(e){e.stopPropagation();document.getElementById('pvMoveSel').classList.toggle('open');};
+    document.addEventListener('click',function(){document.getElementById('pvMoveSel').classList.remove('open');});
     document.getElementById('pvImg').onerror=function(){pvFail()};
     /* 手机端手势：左滑下一张、右滑上一张；旋转后方向随卡片一起转 */
     var bEl=pvEl.querySelector('.body'),tsX=0,tsY=0;
@@ -3426,22 +4311,61 @@ function pvShow(p,n){
     bEl.addEventListener('touchstart',function(e){
       if(e.touches.length===1){tsX=e.touches[0].clientX;tsY=e.touches[0].clientY;}
     },{passive:true});
+    var pvLastTapT=0,pvLastTapX=0,pvLastTapY=0;
     bEl.addEventListener('touchend',function(e){
       if(!e.changedTouches||e.changedTouches.length!==1)return;
-      var dx=e.changedTouches[0].clientX-tsX,dy=e.changedTouches[0].clientY-tsY;
-      var along,across;
-      if(pvRot===90){along=dy;across=dx;}
-      else if(pvRot===270){along=-dy;across=-dx;}
-      else{along=dx;across=dy;}
-      if(Math.abs(along)<45||Math.abs(along)<Math.abs(across)*1.4)return;
-      if(along<0)pvNext();else pvPrev();
+      var tx=e.changedTouches[0].clientX,ty=e.changedTouches[0].clientY;
+      var dx=tx-tsX,dy=ty-tsY;
+      var ib=document.getElementById('pvInfoBox'),ibOn=ib&&ib.style.display==='flex';
+      var adx=Math.abs(dx),ady=Math.abs(dy);
+      /* 飞牛 WebView 读不到屏幕实际方向：左转与右转各写死一套，绝不共用换算。
+         切图先判（纵向 dy 主导），信息卡片后判（横向 dx 主导），带斜向也能识别。 */
+      if(pvRot===90){
+        /* 右转90：视觉左滑=实际上滑(dy<0)→下一张；视觉右滑=实际下滑(dy>0)→上一张
+                   视觉上滑=实际右滑(dx>0)→弹卡片；视觉下滑=实际左滑(dx<0)→关卡片 */
+        if(ady>=45&&ady>=adx*0.8){pvLastTapT=0;if(dy<0)pvNext();else pvPrev();return;}
+        if(adx>=50){pvLastTapT=0;if(dx>0)pvInfoOpen();else if(ibOn)ib.style.display='none';return;}
+      }else if(pvRot===270){
+        /* 左转270：视觉左滑=实际下滑(dy>0)→下一张；视觉右滑=实际上滑(dy<0)→上一张
+                    视觉上滑=实际左滑(dx<0)→弹卡片；视觉下滑=实际右滑(dx>0)→关卡片 */
+        if(ady>=45&&ady>=adx*0.8){pvLastTapT=0;if(dy>0)pvNext();else pvPrev();return;}
+        if(adx>=50){pvLastTapT=0;if(dx<0)pvInfoOpen();else if(ibOn)ib.style.display='none';return;}
+      }else{
+        /* 未旋转：左右滑切图、上滑弹卡片、下滑关卡片 */
+        if(adx>=45&&adx>=ady*0.8){pvLastTapT=0;if(dx<0)pvNext();else pvPrev();return;}
+        if(ady>=50){pvLastTapT=0;if(dy<0)pvInfoOpen();else if(ibOn)ib.style.display='none';return;}
+      }
+      /* 未达到滑动阈值：点击关闭卡片、双击切换悬浮元素 */
+      var now=Date.now();
+      if(ibOn&&now-pvInfoShownAt>350){ib.style.display='none';pvLastTapT=0;return;}
+      if(now-pvLastTapT<600&&Math.abs(tx-pvLastTapX)<40&&Math.abs(ty-pvLastTapY)<40){
+        pvLastTapT=0;
+        ['pvCfm','pvJumpBox','pvMoveBox','pvInfoBox'].forEach(function(id){
+          var el=document.getElementById(id);if(el)el.style.display='none';
+        });
+        pvEl.classList.toggle('quiet');
+        setTimeout(function(){pvSyncScroll();pvSyncBadges();},0);
+      }else{pvLastTapT=now;pvLastTapX=tx;pvLastTapY=ty;}
     },{passive:true});
-    /* 电脑端看图：点击图片区左半边上一张、右半边下一张（全屏与非全屏均可） */
+    /* 电脑端看图：图片区左 1/3 上一张、右 1/3 下一张；中间 1/3 单击显示/隐藏悬浮元素。
+       全屏与窗口预览都按图片实际绘制区分三段（窗口卡片较窄，若按视口分会导致点图片左右不切图）；底栏始终保留。 */
     bEl.addEventListener('click',function(e){
       if(!pvEl)return;
       if(!window.matchMedia||!window.matchMedia('(hover:hover) and (pointer:fine)').matches)return;
       var cfm=document.getElementById('pvCfm');if(cfm&&cfm.style.display==='flex')return;
-      if(e.clientX<window.innerWidth/2)pvPrev();else pvNext();
+      var desktop=window.matchMedia&&window.matchMedia('(min-width:901px)').matches;
+      var lo=0,hi=window.innerWidth;
+      var ir=document.getElementById('pvImg').getBoundingClientRect();
+      if(ir.width>60){lo=ir.left;hi=ir.right;}  /* 按图片绘制区分三段，居中留白也一致 */
+      var rel=(e.clientX-lo)/(hi-lo);
+      if(rel<1/3){pvPrev();return;}
+      if(rel>2/3){pvNext();return;}
+      if(!desktop)return;  /* 仅电脑端中间段切换悬浮元素，手机端不响应 */
+      ['pvCfm','pvJumpBox','pvMoveBox','pvInfoBox'].forEach(function(id){
+        var el=document.getElementById(id);if(el)el.style.display='none';
+      });
+      pvEl.classList.toggle('quiet');
+      setTimeout(function(){pvSyncScroll();pvSyncBadges();},0);
     });
     /* 电脑端看图：键盘左右方向键切图（左=上一张，右=下一张），全屏与非全屏均可。
        挂在 document 上一次即可；预览关闭时 pvEl 为 null 直接返回；确认框弹出或输入框聚焦时不抢键。 */
@@ -3474,6 +4398,7 @@ function pvDelete(){
        /* 只删当前这张时不展示任何多余状态，直接切下一张；
           发生跨目录联动时给一次性提示，并修正当前接口可能被连带删掉的数量。 */
        if(pvTotal>0)pvTotal=Math.max(0,pvTotal-1-(j.synced_cat||0));
+       pvRotAnchor=-1;
        if(j.synced)msg('已同步清理 '+j.synced+' 张相同图片'+(j.synced_failed?('，'+j.synced_failed+' 张失败'):''));
        pvLoad();
      }).catch(function(e){btn.disabled=false;btn.title='删除失败，可重试';msg('请求失败：'+e,'warn')});
@@ -3485,7 +4410,7 @@ function pvDelete(){
     : '加入全局黑名单，其他目录里的同一张采集图也会一起删除，以后采集任务扫到自动跳过。自传图只删当前这一张。';
   pvAsk('删除这张图片？',tip,true,'删除',go);
 }
-/* 魔术师：① 把「downloaded.txt 有记录但文件已被外部删除」的 ID 补入黑名单；
+/* 魔术师：① 把「imageid.list.txt 有记录但文件已被外部删除」的 ID 补入黑名单；
    ② 全局删除所有分类和备份目录里 ID 已进黑名单的采集图（自传图无 ID，不会被删） */
 function pvMagic(){
   var btn=document.getElementById('pvMagic');if(!btn||btn.disabled)return;
@@ -3527,11 +4452,29 @@ function pvMagic(){
 /* Copy buttons: delegated binding + clipboard API -> execCommand -> selectable box.
    The fnOS App embeds this page in an iframe where clipboard-write is often
    denied, so a silent Promise rejection must never leave the button dead. */
+function cpToast(msg){
+  if(!window.matchMedia||!matchMedia('(max-width:900px)').matches)return;
+  var t=document.getElementById('cpToast');
+  if(!t){t=document.createElement('div');t.id='cpToast';t.className='cp-toast';document.body.appendChild(t);}
+  t.textContent=msg;t.classList.add('on');
+  clearTimeout(t._tm);t._tm=setTimeout(function(){t.classList.remove('on')},1500);
+}
 function copyUrl(btn){
   /* Copy the token-free, host-aware URL (see directUrl above). */
   var url=directUrl(btn.getAttribute('data-p')||'');
-  var old=btn.textContent||'复制地址';
-  function done(){btn.textContent='已复制';setTimeout(function(){btn.textContent=old},1600);}
+  if(btn.getAttribute('data-seq')){
+    /* 每次复制生成一个专属 token，各设备/轮播实例用各自地址、计数互不影响 */
+    var tk='tok'+Date.now().toString(36)+Math.random().toString(36).slice(2,10);
+    url+='?order=seq&t='+tk;
+  }
+  var tx=btn.querySelector('.at'),old=tx?tx.textContent:(btn.textContent||'随机图 API');
+  btn.style.minWidth=btn.offsetWidth+'px'; /* lock width so the border won't shrink on short labels */
+  function done(){
+    if(tx)tx.textContent='已复制';
+    btn.classList.add('copied');
+    cpToast('链接已复制');
+    setTimeout(function(){if(tx)tx.textContent=old;btn.classList.remove('copied')},1600);
+  }
   function legacy(){
     var ta=document.createElement('textarea');
     ta.value=url;ta.setAttribute('readonly','');
@@ -3550,8 +4493,8 @@ function copyUrl(btn){
       act.appendChild(box);
     }
     box.style.display='block';box.focus();box.select();
-    btn.textContent='长按上方地址复制';
-    setTimeout(function(){btn.textContent=old},5000);
+    if(tx)tx.textContent='长按上方地址复制';
+    setTimeout(function(){if(tx)tx.textContent=old},5000);
   }
   function fallback(){if(legacy()){done()}else{manual()}}
   if(navigator.clipboard&&navigator.clipboard.writeText){
@@ -3573,31 +4516,24 @@ document.addEventListener('click',function(e){
   }
 });
 function cfgMsg(t,c){var e=document.getElementById('cfgmsg');if(!e)return;e.textContent=t;e.className='cfgmsg show '+(c||'');}
-/* 主题模式：切换即时生效并写入配置，无需重启 */
+/* 主题模式：标题栏图标，点击 跟随系统→浅色→深色 循环，仅本机保存 */
 (function(){
-  var box=document.getElementById('f_theme');
-  if(!box)return;
-  var cur=document.getElementById('f_theme_cur');
-  var opts=box.querySelectorAll('.topt');
+  var btn=document.getElementById('themeIcon');
+  if(!btn)return;
   var labels={auto:'跟随系统',light:'浅色',dark:'深色'};
+  var seq=['auto','light','dark'];
+  var TH_AUTO='<svg viewBox="0 0 24 24"><path d="M12 8a2.83 2.83 0 0 0 4 4 4 4 0 1 1-4-4"/><path d="M12 2v2"/><path d="M12 20v2"/><path d="m4.9 4.9 1.4 1.4"/><path d="m17.7 17.7 1.4 1.4"/><path d="M2 12h2"/><path d="M20 12h2"/><path d="m6.3 17.7-1.4 1.4"/><path d="m19.1 4.9-1.4 1.4"/></svg>';
+  var TH_LIGHT='<svg viewBox="0 0 24 24"><path d="M12 3v2.25m6.364.386-1.591 1.591M21 12h-2.25m-.386 6.364-1.591-1.591M12 18.75V21m-4.773-4.227-1.591 1.591M5.25 12H3m4.227-4.773L5.636 5.636M15.75 12a3.75 3.75 0 1 1-7.5 0 3.75 3.75 0 0 1 7.5 0Z"/></svg>';
+  var TH_DARK='<svg viewBox="0 0 24 24"><path d="M21.752 15.002A9.72 9.72 0 0 1 18 15.75c-5.385 0-9.75-4.365-9.75-9.75 0-1.33.266-2.597.748-3.752A9.753 9.753 0 0 0 3 11.25C3 16.635 7.365 21 12.75 21a9.753 9.753 0 0 0 9.002-5.998Z"/></svg>';
+  var icons={auto:TH_AUTO,light:TH_LIGHT,dark:TH_DARK};
   var v=document.documentElement.getAttribute('data-theme')||'auto';
   if(!labels[v])v='auto';
-  function setVal(nv){
-    box.setAttribute('data-v',nv);
-    cur.textContent=labels[nv];
-    for(var k=0;k<opts.length;k++)opts[k].classList.toggle('on',opts[k].getAttribute('data-v')===nv);
-  }
-  function choose(nv){
-    setVal(nv);box.classList.remove('open');
-    if(window.rpTheme)window.rpTheme(nv);
-    cfgMsg('主题已切换（仅本机）','ok');
-  }
-  setVal(v);
-  cur.onclick=function(e){e.stopPropagation();box.classList.toggle('open');};
-  for(var i=0;i<opts.length;i++)(function(o){
-    o.onclick=function(e){e.stopPropagation();choose(o.getAttribute('data-v'));};
-  })(opts[i]);
-  document.addEventListener('click',function(){box.classList.remove('open');});
+  function render(nv){btn.innerHTML=icons[nv];btn.title='主题：'+labels[nv]+'（点击切换）';}
+  render(v);
+  btn.onclick=function(e){e.stopPropagation();
+    var i=seq.indexOf(v);v=seq[(i+1)%seq.length];render(v);
+    if(window.rpTheme)window.rpTheme(v);
+  };
 })();
 document.getElementById('save').onclick=function(){
   var btn=this;btn.disabled=true;cfgMsg('正在保存…','');
@@ -3813,6 +4749,19 @@ function filterLabel(cfg){
   r.push((SORTN[cfg.sorting]||cfg.sorting||'Hot')+'排序');
   return r.join(' · ');
 }
+/* 六个任务按钮按状态切换颜色与图标（方案 C） */
+function taskBtns(t){
+  var id=esc(t.id),stopping=t.running&&t.phase==='stopping',h='';
+  var runOff='开始';
+  h+='<button class="'+(t.enabled?'torange':'tgreen')+'" data-act="toggle" data-id="'+id+'" title="'+(t.enabled?'停用':'启用')+'">'+(t.enabled?TICO_MINUS:TICO_CHECK)+'<span class="at">'+(t.enabled?'停用':'启用')+'</span></button>';
+  h+=(stopping?'<button class="torange" disabled data-act="stop"':(t.running?'<button class="tred" data-act="stop"':'<button class="tgreen" data-act="run"'))
+    +' data-id="'+id+'" title="'+(stopping?'稍等':(t.running?'停止':runOff))+'">'
+    +(t.running?TICO_STOP:TICO_RUN)+'<span class="at">'+(stopping?'稍等':(t.running?'停止':runOff))+'</span></button>';
+  h+='<button data-act="edit" data-id="'+id+'" title="编辑">'+TICO_EDIT+'<span class="at">编辑</span></button>';
+  h+='<button data-act="log" data-id="'+id+'" title="日志">'+TICO_LOG+'<span class="at">日志</span></button>';
+  h+='<button class="tredol" data-act="delete" data-id="'+id+'" title="删除">'+TICO_DEL+'<span class="at">删除</span></button>';
+  return h;
+}
 function renderTasks(tasks,now){
   var box=document.getElementById('tasklist');
   tasks=tasks.filter(function(t){return (t.type||'fetch')!=='compress';});
@@ -3833,12 +4782,7 @@ function renderTasks(tasks,now){
     h+='<div class="note">'+esc(last)+esc(due)+'</div>';
     if(t.error)h+='<div class="note warn">'+esc(t.error)+'</div>';
     h+='<div class="acts tacts">';
-    h+='<button data-act="toggle" data-id="'+esc(t.id)+'">'+(t.enabled?'停用':'启用')+'</button>';
-    h+='<button data-act="run" data-id="'+esc(t.id)+'"'+(t.running?' disabled':'')+'>立即运行</button>';
-    h+='<button data-act="stop" data-id="'+esc(t.id)+'"'+((t.running&&!stopping)?'':' disabled')+'>'+(stopping?'停止中…':'停止')+'</button>';
-    h+='<button data-act="edit" data-id="'+esc(t.id)+'">编辑</button>';
-    h+='<button data-act="log" data-id="'+esc(t.id)+'">日志</button>';
-    h+='<button data-act="delete" data-id="'+esc(t.id)+'">删除</button>';
+    h+=taskBtns(t);
     h+='</div></div>';
   }
   box.innerHTML=h;
@@ -3851,9 +4795,10 @@ function zcfgLabel(cfg){
   r.push('短边≤'+(cfg.max_height?cfg.max_height:'不限'));
   r.push('体积≤'+(cfg.max_size_mb?cfg.max_size_mb+'MB':'不限'));
   r.push('质量'+(cfg.q_min||85)+'-'+(cfg.q_max||98));
-  r.push(cfg.to_jpg?'转JPG':'仅压JPG');
+  r.push(cfg.to_jpg?'统一转JPG':'仅压JPG');
   if(cfg.recursive)r.push('含子目录');
   if(cfg.full_backup)r.push('全量备份');
+  if(cfg.dedup_backup)r.push('去重备份');
   return r.join(' · ');
 }
 function renderZipTasks(tasks,now){
@@ -3875,12 +4820,7 @@ function renderZipTasks(tasks,now){
     h+='<div class="note">'+esc(last)+esc(due)+'</div>';
     if(t.error)h+='<div class="note warn">'+esc(t.error)+'</div>';
     h+='<div class="acts tacts">';
-    h+='<button data-act="toggle" data-id="'+esc(t.id)+'">'+(t.enabled?'停用':'启用')+'</button>';
-    h+='<button data-act="run" data-id="'+esc(t.id)+'"'+(t.running?' disabled':'')+'>立即运行</button>';
-    h+='<button data-act="stop" data-id="'+esc(t.id)+'"'+((t.running&&!stopping)?'':' disabled')+'>'+(stopping?'停止中…':'停止')+'</button>';
-    h+='<button data-act="edit" data-id="'+esc(t.id)+'">编辑</button>';
-    h+='<button data-act="log" data-id="'+esc(t.id)+'">日志</button>';
-    h+='<button data-act="delete" data-id="'+esc(t.id)+'">删除</button>';
+    h+=taskBtns(t);
     h+='</div></div>';
   }
   box.innerHTML=h;
@@ -3893,7 +4833,8 @@ function zCfgFromForm(){
     q_max:val('z_qmax'),q_min:val('z_qmin'),
     to_jpg:document.getElementById('z_tojpg').checked?'1':'0',
     recursive:document.getElementById('z_rec').checked?'1':'0',
-    full_backup:document.getElementById('z_fullbackup').checked?'1':'0'};
+    full_backup:document.getElementById('z_fullbackup').checked?'1':'0',
+    dedup_backup:document.getElementById('z_dedupbackup').checked?'1':'0'};
 }
 function zFillForm(cfg){
   var map={z_src:'src_dir',z_backup:'backup_dir',z_height:'max_height',
@@ -3903,6 +4844,7 @@ function zFillForm(cfg){
   document.getElementById('z_tojpg').checked=String(cfg.to_jpg)!=='0';
   document.getElementById('z_rec').checked=String(cfg.recursive)==='1';
   document.getElementById('z_fullbackup').checked=String(cfg.full_backup)==='1';
+  document.getElementById('z_dedupbackup').checked=String(cfg.dedup_backup)==='1';
 }
 function zResetForm(){
   document.getElementById('z_name').value='';
@@ -3914,6 +4856,7 @@ function zResetForm(){
 }
 var zEditingId='';
 var knownTasks={};
+var tlogTaskId='',zlogTaskId='';
 /* 概览里的采集 / 压缩运行状态汇总（数据来自 /_tasks 轮询） */
 function overviewTaskStatus(){
   var f={n:0,en:0,run:null,last:null},z={n:0,en:0,run:null,last:null};
@@ -3946,12 +4889,26 @@ function poll(){
        if(tk.type==='compress'){if(!zipRunning)zipRunning=tk;}
        else if(!running)running=tk;}}
      if(running){
-       var box=document.getElementById('tlog');box.style.display='block';
-       box.textContent=(running.log||[]).join(String.fromCharCode(10));box.scrollTop=box.scrollHeight;
+       var box=document.getElementById('tlog');box.style.display='block';tlogTaskId=running.id;
      }
      if(zipRunning){
-       var zbox=document.getElementById('zlog');zbox.style.display='block';
-       zbox.textContent=(zipRunning.log||[]).join(String.fromCharCode(10));zbox.scrollTop=zbox.scrollHeight;
+       var zbox=document.getElementById('zlog');zbox.style.display='block';zlogTaskId=zipRunning.id;
+     }
+     /* 任务结束后 running 变空，但日志框仍打开：继续同步最后的收尾行，
+        不再需要手动再点一次「日志」按钮 */
+     if(tlogTaskId&&knownTasks[tlogTaskId]){
+       var box=document.getElementById('tlog');
+       if(box.style.display!=='none'){
+         var txt=(knownTasks[tlogTaskId].log||[]).join(String.fromCharCode(10))||'（暂无日志）';
+         if(box.textContent!==txt){box.textContent=txt;box.scrollTop=box.scrollHeight;}
+       }
+     }
+     if(zlogTaskId&&knownTasks[zlogTaskId]){
+       var zbox=document.getElementById('zlog');
+       if(zbox.style.display!=='none'){
+         var txt=(knownTasks[zlogTaskId].log||[]).join(String.fromCharCode(10))||'（暂无日志）';
+         if(zbox.textContent!==txt){zbox.textContent=txt;zbox.scrollTop=zbox.scrollHeight;}
+       }
      }
      setTimeout(poll,3000);
    }).catch(function(){setTimeout(poll,5000)});
@@ -3970,8 +4927,10 @@ document.getElementById('tasklist').addEventListener('click',function(e){
     document.getElementById('t_name').scrollIntoView({block:'center'});
     clearMsg();
   }else if(act==='log'&&t){
+    tlogTaskId=id;
     var box=document.getElementById('tlog');box.style.display='block';
     box.textContent=(t.log&&t.log.length)?t.log.join(String.fromCharCode(10)):'（暂无日志）';
+    box.scrollTop=box.scrollHeight;
   }else if(act==='delete'){
     if(!window.confirm('确定删除这个采集任务？'))return;
     tpost('/_tasks/delete',{id:id},function(j){
@@ -4019,8 +4978,10 @@ document.getElementById('zlist').addEventListener('click',function(e){
     document.getElementById('z_name').scrollIntoView({block:'center'});
     zclearMsg();
   }else if(act==='log'&&t){
+    zlogTaskId=id;
     var box=document.getElementById('zlog');box.style.display='block';
     box.textContent=(t.log&&t.log.length)?t.log.join(String.fromCharCode(10)):'（暂无日志）';
+    box.scrollTop=box.scrollHeight;
   }else if(act==='delete'){
     if(!window.confirm('确定删除这个压缩任务？'))return;
     tpost('/_tasks/delete',{id:id},function(j){
@@ -4050,6 +5011,51 @@ document.getElementById('zsave').onclick=function(){
   });
 };
 poll();
+/* 全局悬浮魔术师：独立于预览确认框，所有面板可用；接口 category 留空=只统计全局 */
+(function(){
+  var fab=document.getElementById('magicFab');if(!fab)return;
+  fab.innerHTML=PV_ICO_MAGIC+'<span class="mfab-t">魔术师</span>';
+  function mfAsk(title,desc,okText,onYes,danger){
+    var box=document.getElementById('mfCfm'),ct=document.getElementById('mfCfmt');
+    ct.textContent=title;ct.style.color=danger?'#d92d20':'';
+    document.getElementById('mfCfmd').textContent=desc;
+    document.getElementById('mfYes').textContent=okText||'确定';
+    box.style.display='flex';
+    document.getElementById('mfNo').onclick=function(){box.style.display='none';};
+    document.getElementById('mfYes').onclick=function(){box.style.display='none';if(onYes)onYes();};
+  }
+  function mfRun(){
+    if(fab.disabled)return;
+    var old=fab.title;fab.disabled=true;fab.title='处理中…';
+    fetch(BASE+'/_image/magician',{method:'POST',
+      headers:{'Content-Type':'application/x-www-form-urlencoded'},body:'cat='})
+     .then(function(r){return r.json()}).then(function(j){
+       fab.disabled=false;fab.title=old;
+       if(!j.ok){mfAsk('魔术师失败',j.error||'未知错误','知道了',null);return;}
+       mfAsk('魔术师完成',
+         '补拉黑：新拉黑 '+j.added+' 个 ID（黑名单共 '+j.total+' 个）；全局清理：共删除 '+j.removed+' 张（采集图 '+j.collected_removed+' / 自传图 '+j.upload_removed+'；备份目录 '+j.in_backup+' 张）；同步清理失效下载记录 '+j.records_removed+' 条'+(j.failed?('，失败 '+j.failed+' 张'):'')+'。',
+         '知道了',function(){location.reload()});
+     }).catch(function(e){fab.disabled=false;fab.title=old;mfAsk('魔术师失败',String(e),'知道了',null)});
+  }
+  function mfMagic(){
+    var tip=CLEANUP_UPLOADS
+      ? '采集图会加入黑名单；自传图按内容指纹记录墓碑，其他目录里的同一张图会一起删除。'
+      : '加入全局黑名单，所有分类和备份目录里的同一张采集图都会一起删除，以后采集任务扫到自动跳过。自传图不受影响。';
+    var normalDesc='① 扫描所有分类，把已下载但文件已不在的条目补入全局黑名单并清理失效下载记录；② 全局删除所有分类和备份目录里已进黑名单的图片。'
+      +(CLEANUP_UPLOADS?'③ 同时按内容指纹清理之前删过的自传图副本。':'');
+    var ask=function(est){
+      if(est>=50)mfAsk('大批量清理 · 请确认',
+        '本次预计清理约 '+est+' 张已拉黑的图片（各分类目录与备份目录中的副本），删除后不可恢复。'+tip,
+        '确认清理 '+est+' 张',mfRun,true);
+      else mfAsk('魔术师 · 批量拉黑并清理',normalDesc,'开始',mfRun);
+    };
+    fetch(BASE+'/_consistency',{cache:'no-store'})
+      .then(function(r){return r.json()})
+      .then(function(j){ask((j.in_blacklist_with_file||0)+(j.backup_blacklist_hits||0))})
+      .catch(function(){ask(0)});
+  }
+  fab.onclick=mfMagic;
+})();
 </script></body></html>""")
 
 
@@ -4067,11 +5073,12 @@ def index_page(host_header, cfg, base=""):
                     % html.escape(err))
         else:
             encoded = quote(name)
-            acts = ('<a class="pv" href="%s/%s" data-p="%s" data-n="%d" target="_blank">打开看看</a>'
-                    '<button class="cp" data-p="%s">复制地址</button>'
+            acts = ('<a class="pv" href="%s/%s" data-p="%s" data-n="%d" target="_blank" title="预览"><svg class="ai" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2.036 12.322a1.012 1.012 0 0 1 0-.639C3.423 7.51 7.36 4.5 12 4.5c4.638 0 8.573 3.007 9.963 7.178.07.207.07.431 0 .639C20.577 16.49 16.64 19.5 12 19.5c-4.638 0-8.573-3.007-9.963-7.178Z"/><path d="M15 12a3 3 0 1 1-6 0 3 3 0 0 1 6 0Z"/></svg><span class="at">预览</span></a>'
+                    '<button class="cp" data-p="%s" data-seq="1" title="顺序图 API"><svg class="ai" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M10 12h11"/><path d="M10 18h11"/><path d="M10 6h11"/><path d="M4 10h2"/><path d="M4 6h1v4"/><path d="M6 18H4c0-1 2-2 2-3s-1-1.5-2-1"/></svg><span class="at">顺序图 API</span><svg class="ac" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m4.5 12.75 6 6 9-13.5"/></svg></button>'
+                    '<button class="cp" data-p="%s" title="随机图 API"><svg class="ai" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m18 14 4 4-4 4"/><path d="m18 2 4 4-4 4"/><path d="M2 18h1.973a4 4 0 0 0 3.3-1.7l5.454-8.6a4 4 0 0 1 3.3-1.7H22"/><path d="M2 6h1.972a4 4 0 0 1 3.6 2.2"/><path d="M22 18h-6.041a4 4 0 0 1-3.3-1.8l-.359-.45"/></svg><span class="at">随机图 API</span><svg class="ac" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m4.5 12.75 6 6 9-13.5"/></svg></button>'
                     % (html.escape(base), html.escape(encoded),
-                       html.escape(encoded), count, html.escape(encoded)))
-            note = ('<div class="note kv">目录为空，或没有 jpg / jpeg / png / webp / gif / bmp / tiff 图片</div>'
+                       html.escape(encoded), count, html.escape(encoded), html.escape(encoded)))
+            note = ('<div class="note kv">目录为空，或图片格式不被支持。</div>'
                     if count == 0 else "")
         rows.append(
             '<div class="api"><div class="name"><code>/%s</code></div>'
@@ -4174,6 +5181,28 @@ class Handler(BaseHTTPRequestHandler):
                     shutil.copyfileobj(fh, self.wfile, 262144)
                 except (BrokenPipeError, ConnectionResetError):
                     pass
+
+    def brand_icon(self):
+        here = os.path.dirname(os.path.abspath(__file__))
+        for p in (os.path.join(here, "ui", "images", "brand.png"),
+                  os.path.join(os.path.dirname(here), "ui", "images", "brand.png")):
+            try:
+                with open(p, "rb") as fh:
+                    return self._send(200, fh.read(), "image/png")
+            except OSError:
+                continue
+        return self.icon()
+
+    def favicon_icon(self):
+        here = os.path.dirname(os.path.abspath(__file__))
+        for p in (os.path.join(here, "ui", "images", "favicon.png"),
+                  os.path.join(os.path.dirname(here), "ui", "images", "favicon.png")):
+            try:
+                with open(p, "rb") as fh:
+                    return self._send(200, fh.read(), "image/png")
+            except OSError:
+                continue
+        return self.icon()
 
     def icon(self):
         here = os.path.dirname(os.path.abspath(__file__))
@@ -4372,6 +5401,33 @@ class Handler(BaseHTTPRequestHandler):
         save_tasks()
         return self.send_json({"ok": True})
 
+    def handle_image_move(self, form):
+        cat = self._form_val(form, "cat")
+        target = self._form_val(form, "to")
+        try:
+            idx = int(self._form_val(form, "i") or "0")
+        except ValueError:
+            idx = 0
+        ok, payload = move_preview_image(cat, idx, target)
+        if not ok:
+            return self.send_json(payload, 400)
+        return self.send_json(payload)
+
+    def handle_image_rotate(self, form):
+        cat = self._form_val(form, "cat")
+        try:
+            idx = int(self._form_val(form, "i") or "0")
+        except ValueError:
+            idx = 0
+        try:
+            deg = int(self._form_val(form, "deg") or "0")
+        except ValueError:
+            deg = 0
+        ok, payload = rotate_preview_image(cat, idx, deg)
+        if not ok:
+            return self.send_json(payload, 400)
+        return self.send_json(payload)
+
     def handle_image_delete(self, form):
         cat = self._form_val(form, "cat")
         try:
@@ -4485,6 +5541,10 @@ class Handler(BaseHTTPRequestHandler):
 
     def route(self, path, base):
         cfg = load_config()
+        if path == "/_favicon":
+            return self.favicon_icon()
+        if path == "/_brand":
+            return self.brand_icon()
         if path == "/_icon":
             return self.icon()
         if path == "/_health":
@@ -4514,6 +5574,14 @@ class Handler(BaseHTTPRequestHandler):
             except (ValueError, IndexError):
                 idx = 0
             return self.send_json({"ok": True, "label": preview_image_label(cat, idx)})
+        if path == "/_preview_info":
+            q = parse_qs(urlparse(self.path).query)
+            cat = q.get("cat", [""])[0]
+            try:
+                idx = int(q.get("i", ["0"])[0])
+            except (ValueError, IndexError):
+                idx = 0
+            return self.send_json(preview_image_info(cat, idx))
         if path == "/_config":
             return self.send_json({"ok": False, "error": "Use POST."}, 405)
         if path == "/_tasks":
@@ -4552,13 +5620,44 @@ class Handler(BaseHTTPRequestHandler):
         # (used by copy-link and third parties) stays random. order=recent&i=N
         # selects the N-th item sorted by file mtime descending.
         query = parse_qs(urlparse(self.path).query)
-        if query.get("order") == ["recent"]:
+        order = query.get("order", [""])[0]
+        if order in ("recent", "seq"):
             def _mtime(p):
                 try:
                     return os.path.getmtime(p)
                 except OSError:
                     return 0.0
             ordered = sorted(cats[canonical], key=lambda p: (_mtime(p), p), reverse=True)
+            if order == "seq":
+                # Per-device server-side cursor: each token keeps its own place,
+                # so two rotators never advance each other. A missing/invalid
+                # token falls back to __default__ (legacy no-token behavior).
+                tok = query.get("t", [""])[0]
+                if not SAFE_SEQ_TOKEN.match(tok or ""):
+                    tok = SEQ_DEFAULT
+                with _seq_lock:
+                    cursors = load_seq_cursors()
+                    meta = load_seq_meta()
+                    now = time.time()
+                    # 新链接生成后 48 小时内从未被请求过则失效（不再激活）
+                    if tok != SEQ_DEFAULT and tok not in cursors:
+                        created = seq_token_created(tok)
+                        if created is not None and now - created > SEQ_FIRST_USE_TTL_H * 3600:
+                            return self.send_text(
+                                "链接已过期（生成后 48 小时内未使用），请重新复制顺序图 API 地址。", 410)
+                    # 撤销连续 30 天无活动的 token，避免无效 token 堆积
+                    purge_stale_seq_tokens(cursors, meta, now)
+                    meta[tok] = now
+                    save_seq_meta(meta)
+                    client = cursors.get(tok)
+                    if not isinstance(client, dict):
+                        client = {}
+                    key = canonical.lower()
+                    idx = client.get(key, 0) % len(ordered)
+                    client[key] = idx + 1
+                    cursors[tok] = client
+                    save_seq_cursors(cursors)
+                return self.send_image(ordered[idx])
             try:
                 idx = int(query.get("i", ["0"])[0])
             except (ValueError, IndexError):
@@ -4596,6 +5695,10 @@ class Handler(BaseHTTPRequestHandler):
                 return self.handle_reload()
             if path == "/_image/delete":
                 return self.handle_image_delete(form)
+            if path == "/_image/rotate":
+                return self.handle_image_rotate(form)
+            if path == "/_image/move":
+                return self.handle_image_move(form)
             if path == "/_image/magician":
                 return self.handle_image_magician(form)
             if path == "/_tasks/save":
