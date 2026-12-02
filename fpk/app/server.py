@@ -41,7 +41,7 @@ from urllib.parse import parse_qs, quote, unquote, urlencode, urlparse
 
 APPNAME = "ranpix"
 APP_TITLE = "RanPix"
-VERSION = "2.3.0"
+VERSION = "2.4.0"
 DEFAULT_PORT = 18580
 GATEWAY_PREFIX = "/app/ranpix"
 SOCKET_NAME = "ranpix.sock"
@@ -180,7 +180,7 @@ def valid_theme(value):
 
 def load_config():
     cfg = {"image_root": "", "port": DEFAULT_PORT, "cache_ttl": 30, "theme": "auto",
-           "cleanup_uploads": 0}
+           "cleanup_uploads": 0, "deep_scan": 0}
     try:
         with open(CONFIG_PATH, "r", encoding="utf-8") as fh:
             data = json.load(fh)
@@ -210,7 +210,8 @@ def save_config(cfg):
                    "port": cfg["port"],
                    "cache_ttl": cfg["cache_ttl"],
                    "theme": valid_theme(cfg.get("theme")),
-                   "cleanup_uploads": 1 if cfg.get("cleanup_uploads") else 0}, fh,
+                   "cleanup_uploads": 1 if cfg.get("cleanup_uploads") else 0,
+                   "deep_scan": 1 if cfg.get("deep_scan") else 0}, fh,
                   ensure_ascii=False, indent=2)
     try:
         os.chmod(CONFIG_PATH, 0o666)
@@ -325,7 +326,10 @@ def seq_token_created(tok):
 # collection task, regardless of category; the file lives beside config.json
 # in ETC_DIR so it survives app updates and is shared across all tasks.
 BLACKLIST_PATH = os.path.join(ETC_DIR, "blacklist.json")
+CUSTOM_API_PATH = os.path.join(ETC_DIR, "custom_apis.json")
+CUSTOM_API_TAGS_PATH = os.path.join(ETC_DIR, "custom_api_tags.json")
 _blacklist_lock = threading.RLock()
+_custom_api_lock = threading.RLock()
 
 
 # 每个目录的图片 ID 索引文件名。旧名 downloaded.txt / imageid.list 首次访问时自动迁移。
@@ -690,7 +694,7 @@ def sweep_missing_blacklist():
                   "move_detail": [(w, s, d) for w, s, d in moves[:20]]}
 
 
-def consistency_check():
+def consistency_check(deep=None):
     """只读体检：统计索引/删除/拉黑三者的偏差，绝不修改任何文件。
 
     Returns:
@@ -700,6 +704,8 @@ def consistency_check():
       blacklist_total / recorded_total / collected_files: 规模参考
     """
     cfg = load_config()
+    if deep is None:
+        deep = bool(cfg.get("deep_scan"))
     root = cfg["image_root"]
     cats = categories()
     blacklist = load_blacklist()
@@ -738,8 +744,36 @@ def consistency_check():
         if wid in blacklist and any(tag is None for _p, tag in entries):
             backup_hits += 1
 
+    # 坏图（尾标记缺失或底部绿条）只读计数，与魔术师第三步同口径：只统计现存的
+    # 采集图。categories() 有 TTL 缓存，_file_intact 对已删除文件也返回 False，
+    # 不去重/不过滤会把陈旧路径误报成坏图。
+    if deep:
+        if time.time() - _GREEN_SCAN["ts"] < 300:
+            broken_images = _GREEN_SCAN["count"]
+        else:
+            _cand = [p for p, _t in _deep_candidates()]
+            _DEEP_STATE["est"] = _deep_estimate(_cand)
+            if _DEEP_STATE["est"] > 30 or _DEEP_STATE["running"]:
+                broken_images = None      # 预估超时或后台在跑：先别卡住请求
+            else:
+                broken_images = len(_deep_scan(_cand, _DEEP_STATE))
+                _GREEN_SCAN["count"] = broken_images
+                _GREEN_SCAN["ts"] = time.time()
+    else:
+        # 关闭深度扫描：只用最早的容器尾标记判定，不跑 ffmpeg，几乎零开销
+        broken_images = 0
+        _seen = set()
+        for _p, _tag in all_image_paths():
+            _r = os.path.abspath(_p)
+            if _r in _seen:
+                continue
+            _seen.add(_r)
+            if os.path.isfile(_r) and image_wid(_r) and not _file_intact(_r):
+                broken_images += 1
     return {
         "ok": True,
+        "broken_images": broken_images,
+        "deep_est": round(_DEEP_STATE["est"], 1) if deep else 0,
         "in_blacklist_with_file": len(in_blacklist_with_file),
         "recorded_no_file": len(recorded_no_file),
         "file_no_record": len(file_no_record),
@@ -865,6 +899,59 @@ def purge_blacklisted_everywhere(category=None, cleanup_uploads=None):
                   "cleanup_uploads": bool(cleanup_uploads)}
 
 
+def purge_broken_images(category=None, deep=None):
+    """魔术师第三步：扫描所有分类和备份目录，删除损坏（截断）的采集图。
+
+    判定口径：容器尾标记缺失（JPEG 缺 FF D9 / PNG 缺 IEND / GIF 缺 0x3B）
+    或底部有解码填充绿条（截断 JPEG 内容缺陷）。只处理带 wallhaven ID
+    的采集图；自传图无 ID、不可恢复，一律不碰。删除后只清理「坏图所在
+    目录」的下载记录，绝不加入黑名单，下次采集任务可重新下载该 ID。
+    Returns (ok, payload).
+    """
+    cats = categories()
+    canonical = None
+    if category:
+        canonical, _amb = resolve_category(category, cats)
+    if deep is None:
+        deep = _deep_enabled()
+    candidates = _deep_candidates()
+    scanned = len(candidates)
+    if deep:
+        _DEEP_STATE["est"] = _deep_estimate([p for p, _t in candidates])
+        badset = set(_deep_scan([p for p, _t in candidates], _DEEP_STATE))
+        broken = [t for t in candidates if t[0] in badset]
+    else:
+        # 关闭时只按容器尾标记扫，和最早版本一致
+        broken = [t for t in candidates if not _file_intact(t[0])]
+    removed = failed = in_cat = in_backup = 0
+    by_folder = {}
+    for real, tag in broken:
+        try:
+            os.unlink(real)
+        except OSError:
+            failed += 1
+            continue
+        removed += 1
+        if tag is None:
+            in_backup += 1
+        elif canonical is not None and tag == canonical:
+            in_cat += 1
+        by_folder.setdefault(os.path.dirname(real), set()).add(image_wid(real))
+    # 只清坏图所在目录的记录：别的目录若仍有同 ID 好图，其记录保留，避免重复下载
+    records = 0
+    for folder, wids in by_folder.items():
+        records += remove_downloaded_records_in(folder, wids)
+    if removed:
+        _cache["ts"] = 0.0
+        _GREEN_SCAN["ts"] = 0.0
+    log("magic purge broken: %d/%d removed (%d in category, %d in backup), "
+        "%d failed, %d records cleared" % (removed, scanned, in_cat, in_backup,
+                                           failed, records))
+    return True, {"ok": True, "bad_scanned": scanned, "bad_removed": removed,
+                  "bad_records": records, "bad_failed": failed,
+                  "bad_in_category": in_cat, "bad_in_backup": in_backup}
+
+
 def purge_wid_everywhere(wid, canonical=None):
     """删除指定 wallhaven ID 在所有分类目录和备份目录里的副本。
 
@@ -979,15 +1066,13 @@ def delete_preview_image(category, index):
     Mirrors the `order=recent&i=N` lookup in route() exactly so what the user
     sees is what gets removed. Returns (ok, payload).
     """
-    cats = categories()
-    canonical, _amb = resolve_category(category, cats)
-    if canonical is None or not cats.get(canonical):
-        return False, "分类不存在或无图片"
-    ordered = sorted(cats[canonical], key=lambda p: (_mtime_of(p), p), reverse=True)
+    ordered, canonical = preview_ordered(category)
     if not ordered:
-        return False, "分类无图片"
+        return False, "分类不存在或无图片"
     idx = index % len(ordered)          # preview wraps around at the end
     target = ordered[idx]
+    if canonical is None:
+        canonical = folder_of_image(target)
     wid = image_wid(target)
     name = os.path.basename(target)
     # 先立墓碑再删文件：写墓碑是幂等的原子落盘，一旦失败就中止删除，
@@ -1107,14 +1192,12 @@ def rotate_preview_image(category, index, degrees):
     """
     if degrees not in (90, 180, 270):
         return False, "无效的旋转角度"
-    cats = categories()
-    canonical, _amb = resolve_category(category, cats)
-    if canonical is None or not cats.get(canonical):
-        return False, "分类不存在或无图片"
-    ordered = sorted(cats[canonical], key=lambda p: (_mtime_of(p), p), reverse=True)
+    ordered, canonical = preview_ordered(category)
     if not ordered:
-        return False, "分类无图片"
+        return False, "分类不存在或无图片"
     target = ordered[index % len(ordered)]
+    if canonical is None:
+        canonical = folder_of_image(target)
     wid = image_wid(target)
     name = os.path.basename(target)
 
@@ -1142,14 +1225,11 @@ def rotate_preview_image(category, index, degrees):
         _cache["ts"] = 0.0                  # refresh gallery scan so caches match
         # mtime now changed -> the image moves in the mtime-desc preview order.
         # Return its new index so the frontend can keep showing the same image.
-        cats2 = categories()
-        canon2, _amb2 = resolve_category(category, cats2)
-        if canon2 and cats2.get(canon2):
-            ordered2 = sorted(cats2[canon2], key=lambda p: (_mtime_of(p), p), reverse=True)
-            for idx2, p2 in enumerate(ordered2):
-                if os.path.abspath(p2) == os.path.abspath(target):
-                    new_index = idx2
-                    break
+        ordered2, _canon2 = preview_ordered(category)
+        for idx2, p2 in enumerate(ordered2):
+            if os.path.abspath(p2) == os.path.abspath(target):
+                new_index = idx2
+                break
     log("rotated image: %s by %d deg (wid=%s, %d/%d copies ok, %d failed)"
         % (target, degrees, wid or "n/a", ok_n, len(targets), len(failed)))
     payload = {"ok": ok_n > 0, "rotated": ok_n, "total": len(targets),
@@ -1171,19 +1251,18 @@ def move_preview_image(category, index, target):
     Returns (ok, payload).
     """
     cats = categories()
-    canonical, _amb = resolve_category(category, cats)
-    if canonical is None or not cats.get(canonical):
+    ordered, canonical = preview_ordered(category)
+    if not ordered:
         return False, {"error": "源分类不存在或无图片"}
     dst_canonical, _amb2 = resolve_category(target, cats)
     if dst_canonical is None:
         return False, {"error": "目标分类不存在"}
-    if dst_canonical == canonical:
-        return False, {"error": "源分类和目标分类相同"}
-    ordered = sorted(cats[canonical], key=lambda p: (_mtime_of(p), p), reverse=True)
-    if not ordered:
-        return False, {"error": "分类无图片"}
     idx = index % len(ordered)              # preview wraps around at the end
     src = ordered[idx]
+    if canonical is None:
+        canonical = folder_of_image(src, cats)
+    if dst_canonical == canonical:
+        return False, {"error": "源分类和目标分类相同"}
     name = os.path.basename(src)
     wid = image_wid(src)
 
@@ -1220,10 +1299,7 @@ def move_preview_image(category, index, target):
         % (src, dst, wid or "n/a", rec_removed, rec_added))
 
     # 源文件被移走后，原分类少一张。返回新的预览下标，避免显示错位。
-    cats2 = categories()
-    canon2, _amb3 = resolve_category(category, cats2)
-    ordered2 = (sorted(cats2[canon2], key=lambda p: (_mtime_of(p), p), reverse=True)
-                if canon2 and cats2.get(canon2) else [])
+    ordered2, _canon2 = preview_ordered(category)
     total = len(ordered2)
     new_index = idx if ordered2 else 0
     if new_index >= total:
@@ -1239,11 +1315,7 @@ def preview_image_label(category, index):
 
     排序严格镜像 route() 里的 order=recent&i=N，保证角标与当前预览图一致。
     """
-    cats = categories()
-    canonical, _amb = resolve_category(category, cats)
-    if canonical is None or not cats.get(canonical):
-        return ""
-    ordered = sorted(cats[canonical], key=lambda p: (_mtime_of(p), p), reverse=True)
+    ordered, _canonical = preview_ordered(category)
     if not ordered:
         return ""
     target = ordered[index % len(ordered)]      # 与预览一致：末尾回绕
@@ -1258,11 +1330,7 @@ def preview_image_info(category, index):
     排序严格镜像 route() 的 order=recent&i=N，与 label 保持同一张。
     分辨率取文件物理像素（旋转写盘后即为正确方向），用系统 ffprobe。
     """
-    cats = categories()
-    canonical, _amb = resolve_category(category, cats)
-    if canonical is None or not cats.get(canonical):
-        return {"ok": False}
-    ordered = sorted(cats[canonical], key=lambda p: (_mtime_of(p), p), reverse=True)
+    ordered, _canonical = preview_ordered(category)
     if not ordered:
         return {"ok": False}
     target = ordered[index % len(ordered)]
@@ -1279,6 +1347,150 @@ def preview_image_info(category, index):
     except Exception:
         pass
     return {"ok": True, "name": name, "width": width, "height": height, "size": size}
+
+
+def preview_image_broken(category, index):
+    """当前预览图是否为损坏（截断）的采集图；自传图/完好图返回 False。
+
+    判定口径与魔术师/体检一致：容器尾标记缺失或底部有解码填充绿条。排序严格镜像
+    order=recent&i=N，与 label 保持同一张，避免提示与画面错位。
+    """
+    ordered, _canonical = preview_ordered(category)
+    if not ordered:
+        return False
+    target = ordered[index % len(ordered)]
+    if not image_wid(target):          # 自传图取不到 ID，走普通删除，不弹此提示
+        return False
+    return _file_broken(target)
+
+
+def _preview_new_index(category, wid, fallback):
+    """按 mtime-desc 重新定位某 wid 的下标，返回 (index, total)。"""
+    ordered, _canonical = preview_ordered(category)
+    total = len(ordered)
+    for i, p in enumerate(ordered):
+        if image_wid(p) == wid:
+            return i, total
+    return (min(fallback, total - 1) if total else 0), total
+
+
+def delete_broken_preview(category, index):
+    """删除预览中的当前坏图 + 清该目录下载记录，不加黑名单（下次采集可重下）。
+
+    只删当前这一张，不动其他目录同 ID 副本（全局清理交给魔术师）。
+    Returns (ok, payload).
+    """
+    ordered, canonical = preview_ordered(category)
+    if not ordered:
+        return False, "分类不存在或无图片"
+    idx = index % len(ordered)
+    target = ordered[idx]
+    if canonical is None:
+        canonical = folder_of_image(target)
+    wid = image_wid(target)
+    name = os.path.basename(target)
+    if not _file_broken(target):
+        return False, "这张图片是完好的，无需按坏图删除"
+    if not wid:
+        return False, "自传图请直接使用删除按钮"
+    try:
+        os.unlink(target)
+    except OSError as exc:
+        return False, "删除失败：%s" % exc
+    records = remove_downloaded_records_in(os.path.dirname(target), [wid])
+    _cache["ts"] = 0.0
+    _GREEN_SCAN["ts"] = 0.0
+    _green_cache_save()
+    new_index, total = _preview_new_index(category, wid, idx)
+    log("deleted broken preview: %s (wid=%s, records=%d)" % (target, wid, records))
+    return True, {"ok": True, "deleted": name, "wid": wid,
+                  "records_removed": records,
+                  "new_index": new_index, "total": total}
+
+
+def recollect_broken_preview(category, index):
+    """按当前坏图的 wallhaven ID 重新下载原图并原子替换，恢复下载记录。
+
+    源站本身截断（下载多次都不完整）时返回明确错误，让前端提示改用删除。
+    Returns (ok, payload).
+    """
+    ordered, canonical = preview_ordered(category)
+    if not ordered:
+        return False, "分类不存在或无图片"
+    idx = index % len(ordered)
+    target = ordered[idx]
+    if canonical is None:
+        canonical = folder_of_image(target)
+    wid = image_wid(target)
+    if not wid:
+        return False, "自传图无法重新采集，请选择删除"
+    if not _file_broken(target):
+        return False, "这张图片是完好的，无需重新采集"
+    # 全局 API Key（为空时 Wallhaven 只给 SFW，NSFW 图可能拿不到）
+    key = ""
+    try:
+        with open(FETCH_CONFIG_PATH, "r", encoding="utf-8") as fh:
+            key = str((json.load(fh) or {}).get("api_key") or "").strip()
+    except (OSError, ValueError):
+        pass
+    # 1) 单图 API 取原图地址
+    path_url = ""
+    for attempt in range(3):
+        try:
+            raw = wh_request("https://wallhaven.cc/api/v1/w/" + wid, key, timeout=40)
+            data = (json.loads(raw.decode("utf-8")) or {}).get("data") or {}
+            path_url = data.get("path") or ""
+            if path_url:
+                break
+        except Exception as exc:
+            log("recollect meta %s attempt %d: %s" % (wid, attempt + 1, exc))
+        time.sleep(1)
+    if not path_url:
+        return False, "无法获取原图地址（API 不可用或该 ID 已失效），请稍后重试或选择删除"
+    # 2) 下载并按「写入文件名」的扩展名校验完整性
+    name = os.path.basename(target)
+    blob = None
+    for attempt in range(3):
+        try:
+            b = wh_request(path_url, key, timeout=120)
+            if _image_intact(b, name):
+                blob = b
+                break
+            log("recollect %s attempt %d: truncated (%d bytes)" % (wid, attempt + 1, len(b)))
+        except Exception as exc:
+            log("recollect %s attempt %d: %s" % (wid, attempt + 1, exc))
+        time.sleep(1)
+    if blob is None:
+        return False, "源文件在 Wallhaven 服务器端就是损坏的，多次下载均为截断图，无法恢复，请选择删除"
+    # 3) 原子替换 + 刷 mtime（飞牛缩略图按 mtime 失效）
+    tmp = target + ".recollect.tmp"
+    try:
+        with open(tmp, "wb") as fh:
+            fh.write(blob)
+        os.chmod(tmp, 0o666)
+        os.replace(tmp, target)
+        _warm_green_cache(target)
+        try:
+            os.utime(target, None)
+        except OSError:
+            pass
+    except OSError as exc:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        return False, "写入失败：%s" % exc
+    # 4) 恢复下载记录（重采后该 ID 应重新登记到本目录）
+    records = add_downloaded_records(os.path.dirname(target), [wid])
+    _cache["ts"] = 0.0
+    _GREEN_SCAN["ts"] = 0.0
+    _green_cache_save()
+    new_index, total = _preview_new_index(category, wid, idx)
+    log("recollected broken preview: %s (%d bytes, wid=%s, records=%d)"
+        % (target, len(blob), wid, records))
+    return True, {"ok": True, "name": name, "wid": wid,
+                  "records_added": records, "size": len(blob),
+                  "new_index": new_index, "total": total}
 
 
 def schedule_execv():
@@ -1427,6 +1639,153 @@ def resolve_category(name, cats):
     if len(matches) == 1:
         return matches[0], []
     return None, matches
+
+
+# ---- 自定义接口：多个真实文件夹聚合成一个只读 API 名 ----
+# 配置独立于 categories()：categories() 永远只反映磁盘上的真实文件夹，
+# 魔术师/一致性体检/删除都基于它，因此虚拟接口绝不会被误当成目录去清理。
+# 结构：{"合集名": ["真实分类1", "真实分类2"], ...}
+def load_custom_apis():
+    with _custom_api_lock:
+        try:
+            with open(CUSTOM_API_PATH, "r", encoding="utf-8") as fh:
+                data = json.load(fh)
+        except (OSError, ValueError):
+            return {}
+    if not isinstance(data, dict):
+        return {}
+    out = {}
+    for name, folders in data.items():
+        if not isinstance(name, str) or not SAFE_NAME.match(name) or not folders:
+            continue
+        clean = [f for f in folders if isinstance(f, str) and f]
+        if clean:
+            out[name] = clean
+    return out
+
+
+def save_custom_apis(data):
+    with _custom_api_lock:
+        tmp = CUSTOM_API_PATH + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as fh:
+            json.dump(data, fh, ensure_ascii=False, indent=2)
+        os.replace(tmp, CUSTOM_API_PATH)
+        try:
+            os.chmod(CUSTOM_API_PATH, 0o666)
+        except OSError:
+            pass
+
+
+def load_custom_api_tags():
+    """自定义接口的可选标签：{"接口名": "标签文本"}，独立文件兼容旧配置。"""
+    with _custom_api_lock:
+        try:
+            with open(CUSTOM_API_TAGS_PATH, "r", encoding="utf-8") as fh:
+                data = json.load(fh)
+        except (OSError, ValueError):
+            return {}
+    if not isinstance(data, dict):
+        return {}
+    return {k: str(v).strip() for k, v in data.items()
+            if isinstance(k, str) and isinstance(v, str) and v.strip()}
+
+
+def save_custom_api_tags(data):
+    with _custom_api_lock:
+        tmp = CUSTOM_API_TAGS_PATH + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as fh:
+            json.dump(data, fh, ensure_ascii=False, indent=2)
+        os.replace(tmp, CUSTOM_API_TAGS_PATH)
+        try:
+            os.chmod(CUSTOM_API_TAGS_PATH, 0o666)
+        except OSError:
+            pass
+
+
+def custom_api_name_valid(name, old=""):
+    """接口名合法性：非空、路径安全、不与内部端点/真实目录/根目录冲突。
+
+    old 为编辑时的原接口名：原名保持不变时跳过「已存在」校验，否则改名保存会被误拦。
+    """
+    if not isinstance(name, str) or not name.strip():
+        return False, "接口名不能为空"
+    name = name.strip()
+    if not SAFE_NAME.match(name):
+        return False, "接口名不能包含 / 或 \\，且不超过 128 个字符"
+    if name.startswith("_") or name in ("index.html", "index"):
+        return False, "接口名不能以下划线开头或使用保留名 index"
+    cats = categories()
+    canonical, ambiguous = resolve_category(name, cats)
+    if canonical is not None or ambiguous:
+        return False, "接口名与已有文件夹重名，请换一个"
+    same_as_old = bool(old) and old.strip().casefold() == name.casefold()
+    if not same_as_old:
+        customs = load_custom_apis()
+        for exist in customs:
+            if exist.casefold() == name.casefold():
+                return False, "该接口名已存在"
+    return True, ""
+
+
+def custom_api_pool(name, cats=None):
+    """把自定义接口名解析为多个真实分类的图片合集（按路径去重）。
+
+    Returns (paths, folders) 或 (None, None)。真实分类名不会被当自定义接口解析，
+    保证普通接口行为完全不变。
+    """
+    cats = cats if cats is not None else categories()
+    # 真实分类优先，普通接口不受影响
+    canonical, _amb = resolve_category(name, cats)
+    if canonical is not None:
+        return None, None
+    customs = load_custom_apis()
+    picked = None
+    for key, folders in customs.items():
+        if key == name or key.casefold() == name.casefold():
+            picked = (key, folders)
+            break
+    if not picked:
+        return None, None
+    _key, folders = picked
+    merged, seen = [], set()
+    for folder in folders:
+        real, _a = resolve_category(folder, cats)
+        if real is None:
+            continue
+        for path in cats.get(real) or []:
+            ap = os.path.abspath(path)
+            if ap not in seen:
+                seen.add(ap)
+                merged.append(path)
+    return merged, folders
+
+
+def preview_ordered(category):
+    """预览用的 mtime-desc 序列，同时支持真实分类与自定义接口。
+
+    Returns (ordered_paths, real_folder)。自定义接口下 real_folder 为 None，
+    写操作再用 folder_of_image() 反查图片真正所在的目录。
+    """
+    cats = categories()
+    canonical, _amb = resolve_category(category, cats)
+    if canonical is not None:
+        plist = cats.get(canonical) or []
+        return (sorted(plist, key=lambda p: (_mtime_of(p), p), reverse=True), canonical)
+    pool, _folders = custom_api_pool(category, cats)
+    if pool is None:
+        return [], None
+    return (sorted(pool, key=lambda p: (_mtime_of(p), p), reverse=True), None)
+
+
+def folder_of_image(path, cats=None):
+    """反查图片真实所属分类（自定义接口下用于删除/移动的当前分类统计）。"""
+    cats = cats if cats is not None else categories()
+    ap = os.path.abspath(path)
+    for name, plist in cats.items():
+        for p in plist:
+            if os.path.abspath(p) == ap:
+                return name
+    return ""
 
 
 def root_status(cfg):
@@ -2135,6 +2494,13 @@ def wh_collect(cfg, ctx=None):
                     if len(blob) > max_size or len(blob) < 2048:
                         note("跳过 %s（实际 %d 字节不符）" % (name, len(blob)))
                         continue
+                    if not _image_intact(blob, name):
+                        note("跳过 %s（图片数据不完整/下载被截断，稍后重试）" % name)
+                        dl_fail += 1
+                        if dl_fail >= G["max_dl_fail"]:
+                            trip("连续 %d 次下载到不完整图片，自动停止" % dl_fail)
+                            raise _FetchHalt()
+                        continue
                     if os.path.exists(os.path.join(dest, name)):
                         seen.add(wid)
                         skipped_this_page += 1
@@ -2146,6 +2512,7 @@ def wh_collect(cfg, ctx=None):
                         with open(tmp, "wb") as fh:
                             fh.write(blob)
                         os.replace(tmp, os.path.join(dest, name))
+                        _warm_green_cache(os.path.join(dest, name))
                     except OSError as exc:
                         trip("写入图片失败（磁盘/权限）：%s" % exc)
                         raise _FetchHalt()
@@ -2269,6 +2636,403 @@ def _img_dims(ffprobe, path, ctx=None):
 
 def _img_height(ffprobe, path):
     return _img_dims(ffprobe, path)[1]
+
+
+def _image_intact(data, name):
+    """Reject truncated images by checking the container end marker.
+
+    Wallhaven/JPEG downloads can be cut short mid-transfer while still having
+    a plausible byte count; the decoder then fills the missing scanlines with
+    a solid green strip and browsers stall/blank trying to decode them.
+    """
+    ext = os.path.splitext(name or "")[1].lower()
+    if ext in (".jpg", ".jpeg"):
+        return len(data) >= 2 and data[-2:] == b"\xff\xd9"
+    if ext == ".png":
+        return len(data) >= 8 and data[-8:] == b"IEND\xaeB\x60\x82"
+    if ext == ".gif":
+        return len(data) >= 1 and data[-1:] == b"\x3b"
+    # webp/bmp/tiff: rely on byte-count + ffprobe later (no simple trailer).
+    return True
+
+
+def _file_intact(path, ffprobe=None):
+    """Check an on-disk image's end marker without decoding the whole file."""
+    try:
+        with open(path, "rb") as fh:
+            fh.seek(0, os.SEEK_END)
+            size = fh.tell()
+            if size < 16:
+                return False
+            fh.seek(-16, os.SEEK_END)
+            tail = fh.read()
+    except OSError:
+        return False
+    return _image_intact(tail, path)
+
+
+# 绿条检测缓存：key=(abspath, mtime_ns, size)，文件一变 key 就失效。
+# 预览每次切图都会判定当前图，缓存避免同一张图反复跑 ffmpeg 解码。
+_GREEN_CACHE = {}   # key="abspath|mtime_ns|size" -> bool，落盘持久化，重启后免解码
+_GREEN_SCAN = {"ts": 0.0, "count": 0}   # 全库坏图计数 TTL 缓存（300s）
+_GREEN_PERSIST = os.path.join(ETC_DIR, "green_cache.json")
+_GREEN_LOADED = False
+_GREEN_SAVE_LOCK = threading.Lock()
+
+
+def _green_cache_load():
+    """首次使用时读入绿条判定缓存，避免重启后全库重新解码（约 2 分钟）。"""
+    global _GREEN_LOADED
+    if _GREEN_LOADED:
+        return
+    _GREEN_LOADED = True
+    try:
+        with open(_GREEN_PERSIST, "r", encoding="utf-8") as fh:
+            d = json.load(fh)
+        if isinstance(d, dict):
+            _GREEN_CACHE.update(d)
+    except Exception:
+        pass
+
+
+def _green_cache_save(prune=True):
+    """落盘绿条判定缓存。prune=False 每片快速写，不逐条 stat；片尾才 prune。"""
+    with _GREEN_SAVE_LOCK:
+      try:
+          live = {}
+          for k, v in list(_GREEN_CACHE.items()):
+              if not prune:
+                  live[k] = v
+                  continue
+              parts = k.rsplit("|", 2)
+              if len(parts) != 3 or not parts[0]:
+                  continue
+              real = parts[0]
+              if real.startswith("@"):
+                  real = os.path.join(_green_root(), real[1:])
+              try:
+                  st = os.stat(real)
+              except OSError:
+                  continue
+              if str(st.st_mtime_ns) == parts[1] and str(st.st_size) == parts[2]:
+                  live[k] = v
+          tmp = _GREEN_PERSIST + ".tmp"
+          with open(tmp, "w", encoding="utf-8") as fh:
+              json.dump(live, fh)
+          os.replace(tmp, _GREEN_PERSIST)
+      except Exception:
+          pass
+
+
+def _file_green_strip(path):
+    """检测 JPEG 底部是否有解码填充的纯绿条（截断图的典型症状）。
+
+    某些截断 JPEG 尾部仍带 FF D9（或通过补 EOI 修过），容器校验放行，
+    但图像数据缺失的扫描行被解码器填成纯绿 RGB(0,135,0)。对这类图取
+    底部两行平均色即可识别。仅对 jpg/jpeg 生效；按 (路径,mtime,size)
+    缓存，重复调用零解码开销。
+    """
+    ext = os.path.splitext(path or "")[1].lower()
+    if ext not in (".jpg", ".jpeg"):
+        return False
+    try:
+        st = os.stat(path)
+    except OSError:
+        return False
+    _green_cache_load()
+    keys = _green_keys(path, st)
+    for _k in keys:
+        cached = _GREEN_CACHE.get(_k)
+        if cached is not None:
+            return cached
+    ffmpeg = compress_tools()[0]
+    result = False
+    if ffmpeg:
+        try:
+            proc = subprocess.run(
+                [ffmpeg, "-v", "error", "-threads", "1", "-i", path,
+                 "-vf", "crop=2:2:0:trunc((ih-2)/2)*2,scale=1:1",
+                 "-frames:v", "1", "-f", "rawvideo", "-pix_fmt", "rgb24", "-"],
+                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=15)
+            px = proc.stdout[:3]
+            if len(px) == 3:
+                r, g, b = px[0], px[1], px[2]
+                result = (r <= 10 and 125 <= g <= 145 and b <= 10)
+        except Exception:
+            return False          # 超时/异常不写缓存，下次仍会重试，绝不误判为好图
+    _GREEN_CACHE[keys[0]] = result
+    if len(_GREEN_CACHE) > 20000:  # LRU 淘汰最旧的 2000 条，不再整表清空
+        for _k in list(_GREEN_CACHE)[:2000]:
+            _GREEN_CACHE.pop(_k, None)
+    return result
+
+
+def _file_broken(path):
+    """统一坏图判定：容器尾标记缺失，或底部带解码填充绿条。"""
+    return (not _file_intact(path)) or _file_green_strip(path)
+
+
+# ---- 深度绿条扫描（默认关闭，仅魔术师/体检的批量扫描使用）----
+from concurrent.futures import ThreadPoolExecutor
+
+_GREEN_ROOT = None
+
+
+def _green_root():
+    global _GREEN_ROOT
+    if _GREEN_ROOT is None:
+        try:
+            _GREEN_ROOT = os.path.abspath(load_config()["image_root"])
+        except Exception:
+            _GREEN_ROOT = ""
+    return _GREEN_ROOT
+
+
+def _green_keys(path, st=None):
+    """优先写相对路径 key（目录迁移不失效），同时兼容旧绝对路径 key。"""
+    try:
+        st = st or os.stat(path)
+    except OSError:
+        return []
+    ab = os.path.abspath(path)
+    tail = str(st.st_mtime_ns) + "|" + str(st.st_size)
+    keys = []
+    root = _green_root()
+    if root:
+        try:
+            rel = os.path.relpath(ab, root)
+            if rel and not rel.startswith(".."):
+                keys.append("@" + rel + "|" + tail)
+        except Exception:
+            pass
+    keys.append(ab + "|" + tail)
+    return keys
+
+
+def _green_cache_has(path):
+    """已有绿条判定结果（非 JPG 无需 ffmpeg，视为已处理）。"""
+    if os.path.splitext(path or "")[1].lower() not in (".jpg", ".jpeg"):
+        return True
+    _green_cache_load()
+    try:
+        st = os.stat(path)
+    except OSError:
+        return True
+    return any(k in _GREEN_CACHE for k in _green_keys(path, st))
+
+
+_DEEP_META_PATH = os.path.join(ETC_DIR, "deep_scan_meta.json")
+_DEEP_META = None
+_DEEP_STATE = {"running": False, "done": 0, "total": 0, "broken": 0, "est": 0.0,
+               "started": 0.0, "error": "", "result": None, "cancelled": False}
+_DEEP_GATE = threading.Lock()
+_DEEP_WARM_Q = queue.Queue()
+
+
+def _deep_meta():
+    global _DEEP_META
+    if _DEEP_META is None:
+        try:
+            with open(_DEEP_META_PATH, "r", encoding="utf-8") as fh:
+                d = json.load(fh)
+            _DEEP_META = d if isinstance(d, dict) else {}
+        except Exception:
+            _DEEP_META = {}
+    return _DEEP_META
+
+
+def _deep_meta_save():
+    try:
+        tmp = _DEEP_META_PATH + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as fh:
+            json.dump(_DEEP_META, fh)
+        os.replace(tmp, _DEEP_META_PATH)
+    except Exception:
+        pass
+
+
+def _deep_workers():
+    """低配机不能写死 8 线程：最多 4 个，且不超过一半核数。"""
+    return max(1, min(4, (os.cpu_count() or 2) // 2))
+
+
+def _deep_enabled():
+    try:
+        return bool(load_config().get("deep_scan"))
+    except Exception:
+        return False
+
+
+def _safe_size(p):
+    try:
+        return os.path.getsize(p)
+    except OSError:
+        return 0
+
+
+def _deep_candidates():
+    """去重后的现存采集图 [(绝对路径, 分类 tag)]，tag=None 表示备份目录。"""
+    out, seen = [], set()
+    for path, tag in all_image_paths():
+        real = os.path.abspath(path)
+        if real in seen:
+            continue
+        seen.add(real)
+        if image_wid(real) and os.path.isfile(real):
+            out.append((real, tag))
+    return out
+
+
+def _deep_estimate(cands):
+    """按文件大小分层等距采样 24 张标定耗时，估算全库秒数；结果缓存 7 天。"""
+    n = len(cands)
+    if not n:
+        return 0.0
+    cores = os.cpu_count() or 2
+    key = "%d|%d" % (n, cores)
+    meta = _deep_meta()
+    rec = meta.get(key)
+    if isinstance(rec, dict) and time.time() - float(rec.get("ts", 0)) < 7 * 86400:
+        return float(rec.get("sec", 0.0))
+    k = min(24, n)
+    ordered = sorted(cands, key=_safe_size)
+    step = max(1, n // k)
+    sample = ordered[::step][:k]
+    t0 = time.time()
+    try:
+        with ThreadPoolExecutor(max_workers=_deep_workers()) as ex:
+            list(ex.map(_file_broken, sample))
+    except Exception:
+        pass
+    est = max(0.05, time.time() - t0) * n / max(1, len(sample)) * 1.15
+    meta[key] = {"sec": round(est, 2), "ts": time.time(), "n": n, "cores": cores}
+    if len(meta) > 12:
+        for _k in list(meta)[:len(meta) - 12]:
+            meta.pop(_k, None)
+    _deep_meta_save()
+    return est
+
+
+def _deep_scan(cands, state=None):
+    """分片扫描：每片 50 张并逐片落盘缓存，随时可中断/重启续跑。返回坏图路径。"""
+    from concurrent.futures import ThreadPoolExecutor
+    st = state if state is not None else _DEEP_STATE
+    st["running"] = True
+    st["cancelled"] = False
+    st["error"] = ""
+    st["total"] = len(cands)
+    st["done"] = 0
+    st["broken"] = 0
+    st["started"] = time.time()
+    bad, need = [], []
+    for p in cands:
+        if st["cancelled"]:
+            break
+        if not _file_intact(p):
+            bad.append(p)
+        elif not _green_cache_has(p):
+            need.append(p)
+    st["done"] = len(cands) - len(need)
+    st["broken"] = len(bad)
+    _green_cache_save(prune=False)
+    i = 0
+    while i < len(need) and not st["cancelled"]:
+        chunk = need[i:i + 50]
+        i += len(chunk)
+        try:
+            with ThreadPoolExecutor(max_workers=_deep_workers()) as ex:
+                flags = list(ex.map(_file_broken, chunk))
+        except Exception as exc:
+            st["error"] = str(exc)[:200]
+            break
+        for p, flag in zip(chunk, flags):
+            if flag:
+                bad.append(p)
+        st["done"] = min(st["total"], st["done"] + len(chunk))
+        st["broken"] = len(bad)
+        _green_cache_save(prune=False)   # 每片落盘：中断不丢已完成结果
+    st["running"] = False
+    st["done"] = st["total"]
+    _green_cache_save(prune=True)
+    return bad
+
+
+def _deep_purge_async(category=None):
+    """后台执行魔术师第三步；同一时刻只允许一个深度任务。返回是否成功启动。"""
+    if not _DEEP_GATE.acquire(False):
+        return False
+    _DEEP_STATE["running"] = True
+    _DEEP_STATE["result"] = None
+    _DEEP_STATE["started"] = time.time()
+
+    def job():
+        try:
+            cands = _deep_candidates()
+            tagmap = dict(cands)
+            _DEEP_STATE["est"] = _deep_estimate([p for p, _t in cands])
+            bad = _deep_scan([p for p, _t in cands], _DEEP_STATE)
+            in_cat = sum(1 for p in bad if tagmap.get(p) is not None)
+            in_backup = sum(1 for p in bad if tagmap.get(p) is None)
+            removed = failed = 0
+            by_folder = {}
+            for real in bad:
+                try:
+                    os.unlink(real)
+                except OSError:
+                    failed += 1
+                    continue
+                removed += 1
+                by_folder.setdefault(os.path.dirname(real), set()).add(image_wid(real))
+            records = 0
+            for folder, wids in by_folder.items():
+                records += remove_downloaded_records_in(folder, wids)
+            if removed:
+                _cache["ts"] = 0.0
+                _GREEN_SCAN["ts"] = 0.0
+            _DEEP_STATE["result"] = {
+                "ok": True, "bad_scanned": len(cands), "bad_removed": removed,
+                "bad_records": records, "bad_failed": failed,
+                "bad_in_category": in_cat, "bad_in_backup": in_backup}
+            log("deep purge done: %d/%d removed, %d records" % (removed, len(cands), records))
+        except Exception as exc:
+            _DEEP_STATE["error"] = str(exc)[:300]
+            _DEEP_STATE["result"] = {"ok": False, "error": str(exc)[:300]}
+        finally:
+            _DEEP_STATE["running"] = False
+            _green_cache_save()
+            _DEEP_GATE.release()
+
+    threading.Thread(target=job, daemon=True, name="deep-purge").start()
+    return True
+
+
+def _warm_green_cache(path):
+    """写入侧预热：采集/压缩落盘后排队判定，不阻塞任务线程。"""
+    if not _deep_enabled():
+        return
+    try:
+        _DEEP_WARM_Q.put_nowait(path)
+    except Exception:
+        pass
+
+
+def _deep_warm_loop():
+    n = 0
+    while True:
+        path = _DEEP_WARM_Q.get()
+        try:
+            if os.path.isfile(path):
+                _file_green_strip(path)
+                n += 1
+                if n % 20 == 0:
+                    _green_cache_save(prune=False)
+        except Exception:
+            pass
+        finally:
+            _DEEP_WARM_Q.task_done()
+
+
+threading.Thread(target=_deep_warm_loop, daemon=True, name="green-warm").start()
 
 
 def _size_kb(path):
@@ -2436,6 +3200,9 @@ def compress_images(cfg, ctx=None):
         for p in allimgs:
             if ctx.cancelled():
                 break
+            if not _file_intact(p, ffprobe):
+                note("备份跳过损坏图片：%s" % os.path.basename(p))
+                continue
             before = len(backed_stems)
             if _backup_original(p, os.path.basename(p)) and len(backed_stems) > before:
                 backed += 1
@@ -2467,6 +3234,10 @@ def compress_images(cfg, ctx=None):
                 skipped += 1
                 continue
 
+            if not _file_intact(path, ffprobe):
+                note("跳过损坏图片（数据被截断/缺结束标记）：%s" % name)
+                skipped += 1
+                continue
             width, height = _img_dims(ffprobe, path, ctx)
             size_kb = _size_kb(path)
             if not height or not width or not size_kb:
@@ -2546,6 +3317,7 @@ def compress_images(cfg, ctx=None):
                 continue
             try:
                 os.replace(work, final)
+                _warm_green_cache(final)
             except OSError as exc:
                 note("替换失败，跳过：%s（%s）" % (name, exc))
                 failed += 1
@@ -3003,6 +3775,51 @@ padding:5px 8px;border-radius:5px;box-shadow:0 3px 10px rgba(0,0,0,.18)}
 .stat .k::before{content:"";width:5px;height:5px;border-radius:50%;background:var(--c-run);flex:none}
 .stat .v{margin-top:3px;min-width:0;overflow-wrap:anywhere;font-weight:600;font-size:13.5px}
 .apis{display:flex;flex-direction:column;gap:8px}
+.autoapis{margin-top:12px}
+.autoapis>summary{display:flex;align-items:center;gap:8px;padding:10px 12px;cursor:pointer;
+ border:1px solid var(--line);border-radius:9px;background:#fbfcfe;
+ color:var(--ink);font-size:14px;font-weight:600;list-style:none;
+ -webkit-tap-highlight-color:transparent}
+.autoapis>summary::-webkit-details-marker{display:none}
+.autoapis>summary::before{content:"";flex:none;width:0;height:0;
+ border-left:5px solid var(--muted);border-top:4px solid transparent;
+ border-bottom:4px solid transparent;transition:transform .15s}
+.autoapis[open]>summary::before{transform:rotate(90deg)}
+.autoapis>summary .kv{margin-left:auto;font-weight:400}
+.autoapis>summary .ca-new{margin-left:auto;flex:none;display:inline-flex;align-items:center;justify-content:center;width:34px;height:34px;padding:0;border-radius:50%;user-select:none;-webkit-user-select:none}
+.autoapis>summary .ca-new svg{width:18px;height:18px;flex:none;display:block;stroke:currentColor;fill:none;stroke-width:2;stroke-linecap:round;stroke-linejoin:round}
+.autoapis>.apis{margin-top:8px}
+html.theme-dark .autoapis>summary{background:#161b22}
+.ca-bar{display:flex;align-items:center;gap:10px;flex-wrap:wrap;margin-bottom:10px}
+.apis>.ca-editor{margin-bottom:0}
+.ca-editor{display:flex;flex-direction:column;gap:10px;padding:12px;margin-bottom:12px;
+ border:1px solid var(--line);border-radius:9px;background:#fbfcfe}
+html.theme-dark .ca-editor{background:#161b22}
+.ca-editor #caName::placeholder,.ca-editor #caTags::placeholder{font-size:13px;font-weight:400}
+.ca-editor .ca-row{display:flex;gap:10px;flex-wrap:wrap}
+.ca-editor .ca-row .ca-field{flex:1 1 0;min-width:0}
+.ca-editor .ca-folders{display:flex;flex-wrap:wrap;gap:8px 16px}
+.ca-editor .ca-folder{display:inline-flex;align-items:center;gap:6px;cursor:pointer}
+.ca-editor .ca-folder input{width:16px;height:16px;min-width:0;margin:0;padding:0}
+.ca-editor .btnrow{display:flex;gap:8px;flex-wrap:wrap;justify-content:flex-end;border-top:1px solid var(--line);padding-top:8px}
+.ca-editor .btnrow button{display:inline-flex;align-items:center;justify-content:center;gap:6px}
+.ca-editor .btnrow button svg{width:15px;height:15px;flex:none;stroke:currentColor;fill:none;stroke-width:1.8;stroke-linecap:round;stroke-linejoin:round}
+#caCancel{background:#f0f2f5;border-color:#d0d5dd}
+html.theme-dark #caCancel{background:#30363d;border-color:#444c56}
+.api.ca-api .acts{gap:8px}
+.api.ca-api .ca-mbar{display:flex;flex:none;align-items:center;gap:8px}
+.api.ca-api .ca-mtag{display:none}
+.api.ca-api .note{text-align:left;padding-left:12px}
+.api.ca-api .note .ca-tag{font-weight:400;color:var(--ink);white-space:nowrap}
+.api.ca-api .acts .ca-edit,.api.ca-api .acts .ca-del{min-height:38px;padding:7px 12px;
+ border:1px solid var(--line);border-radius:6px;background:#fff;color:var(--ink);
+ font:inherit;line-height:1.2;cursor:pointer}
+.api.ca-api .acts .ca-edit:hover{background:#eef1fd;border-color:#4a63d8;color:#3d54c0}
+.api.ca-api .acts .ca-del{border-color:#d92d20;color:#d92d20}
+.api.ca-api .acts .ca-del:hover{background:#ffe9e6;border-color:#b42318;color:#b42318}
+html.theme-dark .api.ca-api .acts .ca-edit,html.theme-dark .api.ca-api .acts .ca-del{background:#21262d}
+html.theme-dark .api.ca-api .acts .ca-del{background:#2a1618;border-color:#ff8a80;color:#ff8a80}
+html.theme-dark .api.ca-api .acts .ca-del:hover{background:#3a1e1e;border-color:#ff8a80}
 #tasklist,#zlist{display:flex;flex-direction:column;gap:12px}
 .api{display:flex;flex-wrap:wrap;align-items:center;gap:6px 10px;
 padding:11px 13px;border:1px solid #ccd5e0;border-radius:9px;background:#fbfcfe;
@@ -3013,7 +3830,7 @@ white-space:nowrap}
 .api .num{flex:none;color:#656d76;font-size:13px;white-space:nowrap}
 /* 接口名 /文件夹 的灰色底：加深并做成与右侧按钮同高、同圆角 */
 .api .name code{display:inline-flex;align-items:center;min-height:38px;padding:0 12px;
-border-radius:6px;background:#f1f3f5;font-weight:500;vertical-align:middle}
+border-radius:6px;background:#f1f3f5;font-weight:700;vertical-align:middle}
 .api .acts{display:flex;flex:none;flex-wrap:nowrap;align-items:center;gap:8px;min-width:0}
 /* The link used to be a stretched flex item, so its text sat at the top while
    the button's label was vertically centred. Give it the same box height and
@@ -3061,6 +3878,9 @@ button:hover{border-color:#9aa4b2}
 .cfgmsg{display:none;margin-top:10px;padding:9px 12px;border-radius:8px;font-size:13px;line-height:1.5;overflow-wrap:anywhere}
 .cfgmsg.show{display:block}
 #checkmsg{white-space:pre-line}
+#save,#reload,#consistency{display:inline-flex;align-items:center;justify-content:center;gap:6px}
+#save>svg,#reload>svg,#consistency>svg{display:none;width:15px;height:15px;flex:none;stroke:currentColor;fill:none;stroke-width:1.8;stroke-linecap:round;stroke-linejoin:round}
+@media(min-width:901px){#save>svg,#reload>svg,#consistency>svg{display:block}}
 .chkicon{display:inline-flex;width:17px;height:17px;flex:none;align-items:center;justify-content:center;
 border-radius:3px;cursor:pointer;vertical-align:middle;margin-left:6px}
 .chkicon svg{stroke:currentColor;fill:none;stroke-width:2;stroke-linecap:round;stroke-linejoin:round}
@@ -3094,6 +3914,10 @@ background:#eef1f6;color:#4a5361}
 border-radius:8px;padding:9px 11px;font:12px/1.65 ui-monospace,SFMono-Regular,Consolas,monospace;
 color:#4a5361;white-space:pre-wrap;word-break:break-all;margin-top:10px}
 .frow{display:flex;flex-wrap:wrap;align-items:center;gap:8px;margin-top:12px}
+#tnew,#znew,#tsave,#tcancel,#zsave,#zcancel{display:inline-flex;align-items:center;justify-content:center;gap:6px}
+#tnew svg,#znew svg,#tsave svg,#tcancel svg,#zsave svg,#zcancel svg{width:15px;height:15px;flex:none;stroke:currentColor;fill:none;stroke-width:1.8;stroke-linecap:round;stroke-linejoin:round}
+#tcancel,#zcancel{background:#f0f2f5;border-color:#d0d5dd}
+html.theme-dark #tcancel,html.theme-dark #zcancel{background:#30363d;border-color:#444c56}
 .fstatus{font-size:13px;color:#656d76;min-width:0;overflow-wrap:anywhere}
 #tformbox>summary{color:var(--c-wall);font-weight:600}
 #tformbox[open]>summary{margin-bottom:14px}
@@ -3116,14 +3940,14 @@ font-size:14px;color:#1f2328;white-space:nowrap}
 /* The global `input{appearance:none}` rule leaves native checkboxes blank in
    the fnOS WebView, so they look unselectable. Draw our own box + tick: the
    toggle itself is native, only the visual is ours, so it works everywhere. */
-.opts input[type=checkbox]{-webkit-appearance:none;appearance:none;
+.opts input[type=checkbox],.ca-editor .ca-folder input[type=checkbox]{-webkit-appearance:none;appearance:none;
 width:17px;height:17px;flex:none;min-width:0;margin:0;padding:0;
 border:1.5px solid #c2c8d0;border-radius:4px;background-color:#fff;
 background-repeat:no-repeat;background-position:center;background-size:14px 14px;
 cursor:pointer;vertical-align:middle}
-.opts input[type=checkbox]:checked{background-color:#4a63d8;border-color:#4a63d8;
+.opts input[type=checkbox]:checked,.ca-editor .ca-folder input[type=checkbox]:checked{background-color:#4a63d8;border-color:#4a63d8;
 background-image:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Cpath d='M3 8.5l3 3 7-7' fill='none' stroke='%23fff' stroke-width='2.5' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E")}
-.opts input[type=checkbox]:disabled{opacity:.4;cursor:not-allowed}
+.opts input[type=checkbox]:disabled,.ca-editor .ca-folder input[type=checkbox]:disabled{opacity:.4;cursor:not-allowed}
 .opts label.off{color:#a0a6ad}
 /* 设置页开关：保留原生 checkbox 语义，视觉做成滑动开关 */
 .cleanup-row{padding:12px 14px;border:1px solid #c8d0da;border-radius:12px;background:#fff}
@@ -3257,11 +4081,31 @@ justify-content:center;padding:18px;background:rgba(20,24,30,.55)}
 #pv .cfm .cfmcard{background:#fff;border-radius:12px;width:100%;max-width:340px;
 padding:18px 18px 16px;box-shadow:0 10px 30px rgba(0,0,0,.25)}
 #pv .cfm .cfmt{font-size:15px;font-weight:650;color:#1f2328;margin-bottom:8px}
-#pv .cfm .cfmd{font-size:13px;line-height:1.6;color:#4a5361;overflow-wrap:anywhere}
+#pv .cfm .cfmd{font-size:13px;line-height:1.6;color:#4a5361;overflow-wrap:anywhere;white-space:pre-line}
 #pv .cfm .cfmk{display:flex;align-items:center;gap:8px;margin-top:14px;font-size:14px;color:#1f2328;cursor:pointer}
 #pv .cfm .cfmk input{width:16px;height:16px;min-width:0;margin:0;padding:0;
 -webkit-appearance:checkbox;appearance:checkbox;accent-color:#4a63d8}
 #pv .cfm .cfmact{display:flex;justify-content:flex-end;gap:8px;margin-top:16px}
+/* 坏图提示：电脑端保持三按钮竖排，手机端才改一排；标题居中、卡片不透明 */
+#pv #pvBadBox .cfmact{flex-direction:column}
+#pv #pvBadBox .cfmact button{width:100%;padding:9px 12px;font-size:13px}
+@media(max-width:900px){
+ #pv #pvBadBox .cfmact{flex-direction:row}
+ #pv #pvBadBox .cfmact button{width:auto;padding:8px 12px}
+}
+#pv #pvBadBox{align-items:center;justify-content:center}
+#pv #pvBadBox .cfmt,#pv #pvBadBox .cfmd{text-align:center}
+#pv #pvBadBox .cfmact{justify-content:center}
+/* 预览通用提示框（pvAsk）：标题/说明/按钮/卡片同样居中 */
+#pv #pvCfm{align-items:center;justify-content:center}
+#pv #pvCfm .cfmt,#pv #pvCfm .cfmd{text-align:center}
+#pv #pvCfm .cfmact{justify-content:center}
+/* 坏图提示按钮文字：电脑端保持原样，手机端显示短文字 */
+#pv #pvBadBox .cfmact button .bt-mini{display:none}
+@media(max-width:900px){
+ #pv #pvBadBox .cfmact button .bt-full{display:none}
+ #pv #pvBadBox .cfmact button .bt-mini{display:inline}
+}
 #pv .cfm .mv-sel{margin-top:14px}
 #pv .cfm .jnum{width:100%;margin-top:14px;padding:9px 10px;border:1px solid var(--line);border-radius:8px;background:#fff;color:#1f2328;font-size:15px;box-sizing:border-box;-webkit-appearance:none;appearance:none}
 html.theme-dark #pv .cfm .jnum{background:#21262d;border-color:#30363d;color:var(--ink)}
@@ -3342,6 +4186,10 @@ background:rgba(255,255,255,.30);border-top-color:rgba(0,0,0,.06)}
 @media(max-width:640px){
  .wrap{margin:16px auto 40px;padding:0 12px}
  .card-body,.help-body{padding:12px 10px 16px}
+ /* 手机端聚合接口文件夹选项：固定每行 3 个，选框上下对齐 */
+ .ca-editor .ca-folders{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:10px 8px}
+ .ca-editor .ca-folder{min-width:0;white-space:nowrap}
+ .ca-editor .ca-folder input{flex:none;width:16px;height:16px}
  h1{font-size:19px}
  .grid>div,.grid>div.sm,.grid>div.grow{flex:1 1 100%}
  .grid>.btnrow{flex:1 1 100%!important;min-width:0!important;gap:6px}
@@ -3359,6 +4207,10 @@ background:rgba(255,255,255,.30);border-top-color:rgba(0,0,0,.06)}
  .api{gap:6px 8px;max-width:100%}
  .api .name{max-width:100%;min-width:0}
  .api .name code{min-height:32px}
+ /* 手机端聚合接口：接口名去掉灰底，第一行下边加分割线 */
+ .api.ca-api .name code{background:transparent}
+ html.theme-dark .api.ca-api .name code{background:transparent}
+ .api.ca-api .ca-mbar{border-top:1px solid var(--line);padding-top:8px}
  .api .name .badge{max-width:100%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;vertical-align:bottom}
  .api .note{max-width:100%;min-width:0}
  .api .acts{max-width:100%}
@@ -3372,6 +4224,16 @@ background:rgba(255,255,255,.30);border-top-color:rgba(0,0,0,.06)}
  .api .acts.tacts{flex:1 1 100%;flex-wrap:nowrap;justify-content:space-between;gap:6px}
  .api .acts.tacts button{display:inline-flex;align-items:center;justify-content:center;flex:1 1 0;min-width:0;height:30px;min-height:30px;padding:0 3px;gap:2px;font-size:11px}
  .api .acts .at{display:none}
+ /* 聚合接口按钮与单文件夹接口同款：32×32 纯图标按钮 */
+ .api.ca-api .acts .ca-edit,.api.ca-api .acts .ca-del,.api.ca-api .acts a.pv,.api.ca-api .acts button.cp{width:32px;height:32px;min-height:32px;padding:0}
+ .api.ca-api .acts{margin-left:auto}
+ /* 手机端三行：名称/张数 → 标签/按钮 → 已聚合 */
+ .api.ca-api .ca-mbar{flex:1 1 100%;justify-content:space-between;margin-left:0;min-width:0}
+ .api.ca-api .ca-mtag{display:inline;font-weight:400;padding-left:0}
+ .api.ca-api .ca-dtag,.api.ca-api .ca-dsep{display:none}
+ /* 手机端三处文字与分割线左对齐：去掉接口名/已聚合的左缩进 */
+ .api.ca-api .name code{padding-left:0}
+ .api.ca-api .note{padding-left:0}
  .api .acts.tacts .at{display:inline;white-space:nowrap}
  .api .acts .ai{display:block;width:15px;height:15px}
  .api .acts.tacts button .ai{width:15px;height:15px}
@@ -3436,7 +4298,7 @@ html.theme-dark .ok{color:#5ddb92}
 html.theme-dark .warn{color:#ff8a80}
 html.theme-dark .sec{color:#e0b070;background:#2d2418}
 html.theme-dark #zformbox .sec{color:#7ee0ac;background:#143026}
-html.theme-dark .opts input[type=checkbox]{border-color:#4a525c;background-color:#0d1117}
+html.theme-dark .opts input[type=checkbox],html.theme-dark .ca-editor .ca-folder input[type=checkbox]{border-color:#4a525c;background-color:#0d1117}
 html.theme-dark .opts label.off{color:#6e7681}
 html.theme-dark .cleanup-row{background:#161b22;border-color:#4a525c}
 html.theme-dark .cleanup-row label{color:var(--ink)}
@@ -3551,8 +4413,11 @@ html.theme-dark #pv.full .foot #pvDel,html.theme-dark #pv.full .foot #pvDel:hove
  /* 信息卡片浮层跟随卡片一起旋转：与 .card 同尺寸同变换，卡片贴在旋转后的图片底边 */
  #pv.rot90 #pvInfoBox,#pv.rot270 #pvInfoBox{position:absolute;left:50%;top:50%;right:auto;bottom:auto;
   width:100vh;height:100vw;max-width:none;max-height:none;flex:none}
- #pv.rot90 #pvInfoBox{transform:translate(-50%,-50%) rotate(90deg)}
- #pv.rot270 #pvInfoBox{transform:translate(-50%,-50%) rotate(-90deg)}
+ #pv.rot90 #pvInfoBox,#pv.rot90 #pvBadBox{transform:translate(-50%,-50%) rotate(90deg)}
+ #pv.rot270 #pvInfoBox,#pv.rot270 #pvBadBox{transform:translate(-50%,-50%) rotate(-90deg)}
+ /* 坏图提示浮层跟随卡片一起旋转 */
+ #pv.rot90 #pvBadBox,#pv.rot270 #pvBadBox{position:absolute;left:50%;top:50%;right:auto;bottom:auto;
+  width:100vh;height:100vw;max-width:none;max-height:none;flex:none}
  #pv.rot180 .card{transform:rotate(180deg)}
  /* 旋转后顶栏/底栏：宽度以底栏四按钮为准、两栏同宽（JS 同步），胶囊悬浮在图片上层 */
  #pv.rot90 .bar,#pv.rot270 .bar,
@@ -3595,22 +4460,28 @@ body.pv-open #magicFab{display:none}
 #mfCfm .cfmcard{background:#fff;border-radius:12px;width:100%;max-width:340px;
  padding:18px 18px 16px;box-shadow:0 10px 30px rgba(0,0,0,.25)}
 #mfCfm .cfmt{font-size:15px;font-weight:650;color:#1f2328;margin-bottom:8px}
-#mfCfm .cfmd{font-size:13px;line-height:1.6;color:#4a5361;overflow-wrap:anywhere}
+#mfCfm .cfmd{font-size:13px;line-height:1.6;color:#4a5361;overflow-wrap:anywhere;white-space:pre-line}
 #mfCfm .cfmact{display:flex;justify-content:flex-end;gap:8px;margin-top:16px}
+#mfCfm .cfmt{text-align:center}
+#mfCfm.risk .cfmact{justify-content:space-between}
 #mfCfm .cfmact button{padding:7px 14px;border-radius:8px;border:1px solid var(--line);
  background:#fff;color:var(--ink);font-size:13px;cursor:pointer}
 #mfCfm .cfmact button.danger{background:#d92d20;border-color:#d92d20;color:#fff}
+#mfCfm.risk #mfNo{background:#f0f2f5;border-color:#d0d5dd}
 html.theme-dark #mfCfm .cfmcard{background:#161b22}
 html.theme-dark #mfCfm .cfmt{color:var(--ink)}
 html.theme-dark #mfCfm .cfmd{color:var(--muted)}
 html.theme-dark #mfCfm .cfmact button{background:#21262d;border-color:#30363d;color:var(--ink)}
 html.theme-dark #mfCfm .cfmact button.danger{background:#d92d20;border-color:#d92d20;color:#fff}
+html.theme-dark #mfCfm.risk #mfNo{background:#30363d;border-color:#444c56}
 @media(max-width:900px){
  #magicFab{position:fixed;right:14px;bottom:calc(70px + env(safe-area-inset-bottom,0px));z-index:150;
   width:46px;height:46px;margin:0;padding:0;border-radius:50%;justify-content:center;
   box-shadow:0 4px 16px rgba(31,35,40,.22)}
  #magicFab svg{width:24px;height:24px}
  #magicFab .mfab-t{display:none}
+ /* 手机端输入框聚焦：去掉默认蓝色粗焦点环，改主题色 1px 边框 */
+ html input:focus,html select:focus,html textarea:focus{outline:none;box-shadow:none;border:1px solid var(--brand)}
 }
 </style></head><body><div class="layout">
 <div class="leftcol">
@@ -3644,7 +4515,22 @@ html.theme-dark #mfCfm .cfmact button.danger{background:#d92d20;border-color:#d9
 </section>
 
 <section class="panel" id="panel-api">
-<div class="card c-api"><h2>接口列表</h2><div class="card-body"><div class="apis">$rows</div></div></div>
+<div class="card c-api"><h2>接口列表</h2><div class="card-body">
+<details class="autoapis" open><summary><span class="autoapis-title">多文件夹聚合接口(<b>$customcount</b>)</span><button type="button" class="primary ca-new" id="caNew" title="新建聚合接口" aria-label="新建聚合接口"><svg viewBox="0 0 24 24" aria-hidden="true"><path stroke-linecap="round" stroke-linejoin="round" d="M12 4.5v15m7.5-7.5h-15"/></svg></button></summary><div class="apis">
+<div class="ca-editor" id="caEditor" style="display:none">
+<div class="ca-row">
+<div class="ca-field"><label for="caName">接口名称（建议英文）</label>
+<input id="caName" type="text" maxlength="128" placeholder="例如：Dailyup"></div>
+<div class="ca-field"><label for="caTags">标签（选填）</label>
+<input id="caTags" type="text" maxlength="128" placeholder="例如：风景、人物"></div>
+</div>
+<div class="kv">选择要聚合的文件夹（最少选择2个）</div>
+<div class="ca-folders" id="caFolders"></div>
+<div class="btnrow"><button id="caCancel"><svg viewBox="0 0 24 24" aria-hidden="true"><path stroke-linecap="round" stroke-linejoin="round" d="M6 18 18 6M6 6l12 12"/></svg>取消</button><button class="primary" id="caSave"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M19 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11l5 5v11a2 2 0 0 1-2 2z"/><polyline points="17 21 17 13 7 13 7 21"/><polyline points="7 3 7 8 15 8"/></svg>保存</button></div>
+<div id="caMsg" class="cfgmsg"></div>
+</div>
+$rows</div></details>
+<details class="autoapis"><summary><span class="autoapis-title">单文件夹接口(<b>$autocount</b>)</span><span class="kv">按图片文件夹自动生成</span></summary><div class="apis">$autoRows</div></details></div></div>
 </section>
 
 <section class="panel" id="panel-set">
@@ -3654,15 +4540,17 @@ html.theme-dark #mfCfm .cfmact button.danger{background:#d92d20;border-color:#d9
 <div class="grow"><label for="f_root">图片根目录（留空=自动使用已授权目录）</label>
 <input id="f_root" type="text" value="$root_value" placeholder="留空即自动跟随应用权限中授权的文件夹"></div>
 <div class="sm"><label for="f_ttl">缓存秒数</label><input id="f_ttl" type="number" min="1" max="3600" value="$ttl"></div>
-<div class="btnrow" style="display:flex;align-items:center;gap:8px;flex:1 1 330px;min-width:0"><button class="primary" id="save">保存并应用</button>
-<button id="reload">立即刷新</button>
-<button id="consistency" title="只读检查索引、删除、拉黑三者是否有偏差，不修改任何文件">一致性体检<span id="chkicon" class="chkicon" title="点击查看体检详情" role="button" tabindex="0"></span></button></div>
+<div class="btnrow" style="display:flex;align-items:center;gap:8px;flex:1 1 330px;min-width:0"><button class="primary" id="save"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M19 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11l5 5v11a2 2 0 0 1-2 2z"/><polyline points="17 21 17 13 7 13 7 21"/><polyline points="7 3 7 8 15 8"/></svg>保存并应用</button>
+<button id="reload"><svg viewBox="0 0 24 24" aria-hidden="true"><polyline points="23 4 23 10 17 10"/><polyline points="1 20 1 14 7 14"/><path d="M3.51 9a9 9 0 0 1 14.85-3.36L23 10M1 14l4.64 4.36A9 9 0 0 0 20.49 15"/></svg>立即刷新</button>
+<button id="consistency" title="只读检查索引、删除、拉黑三者是否有偏差，不修改任何文件"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M11 2v2M5 2v2m0-1H4a2 2 0 0 0-2 2v4a6 6 0 0 0 12 0V5a2 2 0 0 0-2-2h-1"/><path d="M8 15a6 6 0 0 0 12 0v-3"/><circle cx="20" cy="10" r="2"/></svg>一致性体检<span id="chkicon" class="chkicon" title="点击查看体检详情" role="button" tabindex="0"></span></button></div>
 </div>
 <div id="checkmsg" class="cfgmsg"></div>
 <div id="cfgmsg" class="cfgmsg"></div>
 <div id="msg"></div>
 <div class="cleanup-row" style="margin-top:14px"><label>清理自传图副本<input type="checkbox" id="f_cleanup_uploads"$cupchecked></label>
 <span class="kv">开启后，删除自传图或点魔术师时会按内容指纹同步清理其他目录里的相同图片（关闭时只清理采集图）</span></div>
+<div class="cleanup-row" style="margin-top:10px"><label>深度坏图扫描<input type="checkbox" id="f_deep_scan"$deepchecked></label>
+<span class="kv">关闭时魔术师和一致性体检只按图片尾标记扫描损坏图(快)；开启后会逐张解码检测图片，图片多或主机配置低时可能耗时很久甚至宕机。</span></div>
 <details class="m-help" id="mhelp"><summary>使用说明</summary><div class="help-body" id="mhelpbody"></div></details>
 </div></div>
 </section>
@@ -3675,7 +4563,7 @@ html.theme-dark #mfCfm .cfmact button.danger{background:#d92d20;border-color:#d9
 <button class="primary" id="keysave"><svg viewBox="0 0 24 24"><path d="M19 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11l5 5v11a2 2 0 0 1-2 2z"/><polyline points="17 21 17 13 7 13 7 21"/><polyline points="7 3 7 8 15 8"/></svg>保存</button></div>
 </div>
 <div id="tasklist"></div>
-<div class="frow"><button class="primary" id="tnew">+ 新建任务</button></div>
+<div class="frow"><button class="primary" id="tnew"><svg viewBox="0 0 24 24" aria-hidden="true"><path stroke-linecap="round" stroke-linejoin="round" d="M12 4.5v15m7.5-7.5h-15"/></svg>新建任务</button></div>
 <details id="tformbox" style="margin-top:14px"><summary style="cursor:pointer;font-size:13px;color:#656d76">任务参数与筛选条件</summary>
 <div class="grid eqrow">
 <div><label for="t_name">任务名称</label><input id="t_name" type="text" placeholder="例如 每日动漫壁纸"></div>
@@ -3747,7 +4635,7 @@ html.theme-dark #mfCfm .cfmact button.danger{background:#d92d20;border-color:#d9
 <div class="eq"><label for="t_minsize">最小体积 KB<span class="hint">0=不限</span></label><input id="t_minsize" type="number" min="0" value="0"></div>
 <div class="eq"><label for="t_maxsize">最大体积 MB<span class="hint">0=不限</span></label><input id="t_maxsize" type="number" min="0" value="0"></div>
 </div>
-<div class="frow"><button class="primary" id="tsave">保存任务</button><button id="tcancel">取消</button></div>
+<div class="frow"><button class="primary" id="tsave"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M19 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11l5 5v11a2 2 0 0 1-2 2z"/><polyline points="17 21 17 13 7 13 7 21"/><polyline points="7 3 7 8 15 8"/></svg>保存任务</button><button id="tcancel"><svg viewBox="0 0 24 24" aria-hidden="true"><path stroke-linecap="round" stroke-linejoin="round" d="M6 18 18 6M6 6l12 12"/></svg>取消</button></div>
 <p class="meta" id="tformmsg"></p>
 </details>
 <div class="cfgmsg" id="tmsg"></div>
@@ -3758,7 +4646,7 @@ html.theme-dark #mfCfm .cfmact button.danger{background:#d92d20;border-color:#d9
 <section class="panel" id="panel-zip">
 <div class="card c-zip"><h2>图片压缩</h2><div class="card-body">
 <div id="zlist"></div>
-<div class="frow"><button class="primary" id="znew">+ 新建压缩任务</button></div>
+<div class="frow"><button class="primary" id="znew"><svg viewBox="0 0 24 24" aria-hidden="true"><path stroke-linecap="round" stroke-linejoin="round" d="M12 4.5v15m7.5-7.5h-15"/></svg>新建压缩任务</button></div>
 <details id="zformbox" style="margin-top:14px"><summary style="cursor:pointer;font-size:13px;color:#656d76">压缩任务参数</summary>
 <div class="grid eqrow">
 <div><label for="z_name">任务名称</label><input id="z_name" type="text" placeholder="例如 每日压缩壁纸"></div>
@@ -3795,7 +4683,7 @@ html.theme-dark #mfCfm .cfmact button.danger{background:#d92d20;border-color:#d9
 </div>
 </div>
 </div>
-<div class="frow"><button class="primary" id="zsave">保存任务</button><button id="zcancel">取消</button></div>
+<div class="frow"><button class="primary" id="zsave"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M19 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11l5 5v11a2 2 0 0 1-2 2z"/><polyline points="17 21 17 13 7 13 7 21"/><polyline points="7 3 7 8 15 8"/></svg>保存任务</button><button id="zcancel"><svg viewBox="0 0 24 24" aria-hidden="true"><path stroke-linecap="round" stroke-linejoin="round" d="M6 18 18 6M6 6l12 12"/></svg>取消</button></div>
 <p class="meta" id="zformmsg"></p>
 </details>
 <div class="cfgmsg" id="zmsg"></div>
@@ -3811,6 +4699,7 @@ html.theme-dark #mfCfm .cfmact button.danger{background:#d92d20;border-color:#d9
 <p class="meta"><b>顺序图 API</b>：按下载顺序轮流返回图片，每次请求自动返回下一张、不重复，适合电视/轮播自动换图；每点一次复制会生成一个专属地址，不同设备各用一个地址、计数互不干扰，进度保存在服务端；地址生成后 48 小时内未使用、或连续 30 天未使用会自动失效。</p>
 <p class="meta"><b>预览</b>：按下载时间由近到远看图、可滑动切换，左下角显示图片 ID（自传图为文件名前 6 位）；「删除」会拉黑并同步清掉其他目录的同 ID 副本；「魔术师」全局清理所有目录和备份目录中已拉黑的采集图，任务运行中会暂缓。</p>
 <p class="meta"><b>清理自传图</b>：设置里开启后，删除自传图或点魔术师时会按内容指纹同步清理其他目录里的相同自传图（采集图不受影响）；关闭时只清理采集图。</p>
+<p class="meta"><b>深度坏图扫描</b>：设置里开启后，魔术师会逐张解码检测图片底部绿条并清理；图片多或机器配置低时会很慢，检测转后台执行并可看进度。关闭时只按图片尾标记判断损坏，速度快。</p>
 <p class="meta"><b>采集任务</b>：周几全不选=单次、勾选=每周定时；按接口顺序下载、只取原图，已下载 ID 记入 <code>imageid.list.txt</code>（该文件只记录当前存在的图片，删图时自动移除对应 ID）；任务开始前自动补拉黑外部删除的图并清理其失效记录；无 API Key 时强制仅 SFW。</p>
 <p class="meta"><b>压缩任务</b>：源目录图片转 JPG，短边超限则缩小、体积超限则降质，填写备份目录则原图备份一次（留空则不备份）；采集图备份时同步登记进备份目录的 <code>imageid.list.txt</code>（索引=该目录现存图片，删图时自动移除）。用系统 ffmpeg。源目录与备份目录需在应用权限中授权。</p>
 <p class="meta"><b>一致性体检</b>：设置页可只读检查黑名单、下载记录与图片文件的偏差，不改动任何文件。</p>
@@ -3823,7 +4712,7 @@ html.theme-dark #mfCfm .cfmact button.danger{background:#d92d20;border-color:#d9
 <div class="cfmact"><button id="mfNo" type="button">取消</button>
 <button id="mfYes" class="danger" type="button">开始</button></div></div></div>
 <script>
-var BASE='$base', GATEWAY=$gateway, DIRECT='$direct', PORT=$port, CLEANUP_UPLOADS=$cleanupuploads;
+var BASE='$base', GATEWAY=$gateway, DIRECT='$direct', PORT=$port, CLEANUP_UPLOADS=$cleanupuploads, DEEP_SCAN_ENABLED=$deepenabled;
 var TDEF=$tdef, CDEF=$cdef;
 /* two-column nav: switch panels, remember last tab */
 function switchTab(p){
@@ -3879,8 +4768,8 @@ var PV_ICO_FS='<svg viewBox="0 0 24 24"><path d="M3.75 3.75v4.5m0-4.5h4.5m-4.5 0
  PV_ICO_ROT='<svg viewBox="0 0 24 24"><path d="m15 15 6-6m0 0-6-6m6 6H9a6 6 0 0 0 0 12h3"/></svg>',
  PV_ICO_ROT_CCW='<svg viewBox="0 0 24 24"><path d="M9 15 3 9m0 0 6-6M3 9h12a6 6 0 0 1 0 12h-3"/></svg>';
  PV_ICO_SAVE='<svg viewBox="0 0 24 24"><path d="m4.5 12.75 6 6 9-13.5"/></svg>';
-PV_ICO_MOVE='<svg viewBox="0 0 24 24"><path d="M9 3.75H6.912a2.25 2.25 0 0 0-2.15 1.588L2.35 13.177a2.25 2.25 0 0 0-.1.661V18a2.25 2.25 0 0 0 2.25 2.25h15A2.25 2.25 0 0 0 21.75 18v-4.162c0-.224-.034-.447-.1-.661L19.24 5.338a2.25 2.25 0 0 0-2.15-1.588H15M2.25 13.5h3.86a2.25 2.25 0 0 1 2.012 1.244l.256.512a2.25 2.25 0 0 0 2.013 1.244h3.218a2.25 2.25 0 0 0 2.013-1.244l.256-.512a2.25 2.25 0 0 1 2.013-1.244h3.859M12 3v8.25m0 0-3-3m3 3 3-3"/></svg>';
-PV_ICO_INFO='<svg viewBox="0 0 24 24"><path d="M11.25 11.25l.041-.02a.75.75 0 0 1 1.063.852l-.708 2.836a.75.75 0 0 0 1.063.853l.041-.021M21 12a9 9 0 1 1-18 0 9 9 0 0 1 18 0Zm-9-3.75h.008v.008H12V8.25Z"/></svg>';
+PV_ICO_MOVE='<svg viewBox="0 0 24 24"><path d="M21 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h6m10 0l-9 9m3-9h6v6"/></svg>';
+PV_ICO_INFO='<svg viewBox="0 0 24 24"><path d="M12 10v10"/><circle cx="12" cy="5" r="1.6" fill="currentColor" stroke="none"/></svg>';
 var TICO_TOGGLE='<svg class="ai" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path fill-rule="evenodd" d="M2.25 12c0-5.385 4.365-9.75 9.75-9.75s9.75 4.365 9.75 9.75-4.365 9.75-9.75 9.75S2.25 17.385 2.25 12ZM9 8.25a.75.75 0 0 0-.75.75v6c0 .414.336.75.75.75h.75a.75.75 0 0 0 .75-.75V9a.75.75 0 0 0-.75-.75H9Zm5.25 0a.75.75 0 0 0-.75.75v6c0 .414.336.75.75.75H15a.75.75 0 0 0 .75-.75V9a.75.75 0 0 0-.75-.75h-.75Z" clip-rule="evenodd"/></svg>';
 var TICO_RUN='<svg class="ai" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path fill-rule="evenodd" d="M4.5 5.653c0-1.427 1.529-2.33 2.779-1.643l11.54 6.347c1.295.712 1.295 2.573 0 3.286L7.28 19.99c-1.25.687-2.779-.217-2.779-1.643V5.653Z" clip-rule="evenodd"/></svg>';
 var TICO_STOP='<svg class="ai" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path fill-rule="evenodd" d="M2.25 12c0-5.385 4.365-9.75 9.75-9.75s9.75 4.365 9.75 9.75-4.365 9.75-9.75 9.75S2.25 17.385 2.25 12Zm6-2.438c0-.724.588-1.312 1.313-1.312h4.874c.725 0 1.313.588 1.313 1.313v4.874c0 .725-.588 1.313-1.313 1.313H9.564a1.312 1.312 0 0 1-1.313-1.313V9.564Z" clip-rule="evenodd"/></svg>';
@@ -3939,10 +4828,39 @@ function pvSyncNav(){
   a.style.left=Math.round(ix+10)+'px';a.style.top=cy2+'px';a.style.right='auto';
   b.style.left=Math.round(ix+dw-10-b.offsetWidth)+'px';b.style.top=cy2+'px';b.style.right='auto';
 }
+/* 手机端信息卡片：竖屏贴图片绘制区底边、旋转态避开底栏胶囊（不再固定屏幕底边） */
+function pvSyncInfoCard(){
+  if(!pvEl)return;
+  var box=document.getElementById('pvInfoBox');
+  if(!box||box.style.display==='none')return;
+  var card=box.querySelector('.cfmcard'),img=document.getElementById('pvImg'),foot=pvEl.querySelector('.foot');
+  if(!card||!img||!foot)return;
+  var mobile=window.matchMedia&&window.matchMedia('(max-width:900px)').matches;
+  if(!mobile)return;   /* 电脑端沿用 pvInfoOpen 角标对齐 + CSS 底边距 */
+  var gap=10,mb;
+  if(pvRot===90||pvRot===270){
+    /* 旋转态：浮层已随卡片旋转，用未变换的 offset 尺寸按 contain 算图片绘制区底边 */
+    var bw=img.offsetWidth,bh=box.offsetHeight;
+    if(!bw||!bh){card.style.marginBottom='';return;}
+    var nw=img.naturalWidth||bw,nh=img.naturalHeight||bh;
+    var sc=Math.min(bw/nw,bh/nh),dh=nh*sc;
+    mb=bh-((bh+dh)/2)+gap;
+    /* 底栏胶囊 bottom:12px + 高 48px，再留 10px 间隙；quiet 隐藏底栏时不限制 */
+    if(foot.offsetHeight>0)mb=Math.max(mb,60+gap);
+  }else{
+    /* 竖屏：图片按 contain 居中，取实际绘制矩形底边；不低于底栏顶部 */
+    var ir=img.getBoundingClientRect(),br=box.getBoundingClientRect(),fr=foot.getBoundingClientRect();
+    if(!ir.height){card.style.marginBottom='';return;}
+    mb=br.bottom-Math.min(ir.bottom,fr.height>0?fr.top:br.bottom)+gap;
+    if(fr.height>0)mb=Math.max(mb,br.bottom-fr.top+gap);
+  }
+  card.style.marginBottom=Math.round(Math.max(0,mb))+'px';
+}
 /* 手机端：角标贴合图片实际绘制区域四角（用 offset 定位，不受旋转 transform 影响） */
 function pvSyncBadges(){
   if(!pvEl)return;
   pvSyncNav();
+  pvSyncInfoCard();
   var t=document.getElementById('pvTitle'),x=document.getElementById('pvX'),i=document.getElementById('pvIdx'),d=document.getElementById('pvId'),img=document.getElementById('pvImg');
   if(!t||!x||!i||!d||!img)return;
   var clear=function(){[t,x,i,d].forEach(function(e){e.style.left='';e.style.top='';e.style.right='';e.style.bottom='';});};
@@ -4089,6 +5007,7 @@ function pvInfoOpen(){
     var bb=box.getBoundingClientRect(),gb=badge.getBoundingClientRect();
     card.style.marginBottom=Math.max(0,Math.round(bb.bottom-gb.bottom))+'px';
   }
+  pvSyncInfoCard();
   fetch(BASE+'/_preview_info?cat='+encodeURIComponent(pvP)+'&i='+pvIdx+'&_='+Date.now())
    .then(function(r){return r.json()}).then(function(j){
      if(!j||!j.ok){body.textContent='无法读取图片信息';return;}
@@ -4230,6 +5149,7 @@ function pvLoad(){
      var el=document.getElementById('pvId');
      if(el&&j&&j.ok)el.textContent=j.label||'';
      pvSyncBadges();
+     if(j&&j.broken){var bb=document.getElementById('pvBadBox');if(bb)bb.style.display='flex';}
    }).catch(function(){});
   setTimeout(pvSyncScroll,0);
 }
@@ -4302,7 +5222,13 @@ function pvShow(p,n){
       '<button id="pvMoveYes" type="button">移动</button></div></div></div></div>'+
 '<div id="pvInfoBox" class="cfm" style="display:none"><div class="cfmcard">'+
       '<div class="cfmd" id="pvInfoBody"></div>'+
-      '</div></div>';
+      '</div></div>'+
+'<div id="pvBadBox" class="cfm" style="display:none"><div class="cfmcard">'+
+      '<div class="cfmt">图片已损坏</div>'+
+      '<div class="cfmd" id="pvBadd">图片数据不完整，建议删除它和下载记录重新采集。</div>'+
+      '<div class="cfmact"><button id="pvBadRe" type="button"><span class="bt-full">立即重新采集</span><span class="bt-mini">立即重采</span></button>'+
+      '<button id="pvBadDel" class="danger" type="button"><span class="bt-full">删除图片和记录</span><span class="bt-mini">清除数据</span></button>'+
+      '<button id="pvBadNo" type="button"><span class="bt-full">稍后处理</span><span class="bt-mini">稍后处理</span></button></div></div></div>';
     document.body.appendChild(pvEl);
     pvEl.addEventListener('click',function(e){if(e.target===pvEl)pvClose()});
     document.getElementById('pvX').onclick=function(e){e.stopPropagation();pvClose();};
@@ -4317,6 +5243,9 @@ function pvShow(p,n){
     document.getElementById('pvMove').onclick=function(){pvMoveOpen()};
     document.getElementById('pvInfo').onclick=function(e){e.stopPropagation();pvInfoOpen()};
     document.getElementById('pvInfoBox').onclick=function(){if(Date.now()-pvInfoShownAt>350)this.style.display='none';};
+    document.getElementById('pvBadNo').onclick=function(){document.getElementById('pvBadBox').style.display='none';};
+    document.getElementById('pvBadDel').onclick=function(){pvBadDelete()};
+    document.getElementById('pvBadRe').onclick=function(){pvBadRecollect()};
     /* 浮层是全屏覆盖层（z-index:10），会拦截图片区触摸；下滑关闭必须绑在浮层自身。
        旋转态浮层不跟着转，按屏幕坐标判定即可；阈值比图片区略宽松。 */
     var pvInfoBoxEl=document.getElementById('pvInfoBox'),ibTsX=0,ibTsY=0;
@@ -4449,15 +5378,70 @@ function pvDelete(){
     : '加入全局黑名单，其他目录里的同一张采集图也会一起删除，以后采集任务扫到自动跳过。自传图只删当前这一张。';
   pvAsk('删除这张图片？',tip,true,'删除',go);
 }
+/* 坏图提示的两个操作：删除图片和记录 / 立即重新采集 */
+function pvBadHide(){var b=document.getElementById('pvBadBox');if(b)b.style.display='none';}
+function pvBadRecollect(){
+  pvBadHide();
+  var btn=document.getElementById('pvBadRe');
+  if(btn){btn.disabled=true;btn.innerHTML='<span class="bt-full">采集中，请稍候…</span><span class="bt-mini">采集中…</span>';}
+  msg('正在重新采集，请稍候…');
+  fetch(BASE+'/_image/recollect',{method:'POST',
+    headers:{'Content-Type':'application/x-www-form-urlencoded'},
+    body:'cat='+encodeURIComponent(pvP)+'&i='+pvIdx})
+   .then(function(r){return r.json()}).then(function(j){
+     if(btn){btn.disabled=false;btn.innerHTML='<span class="bt-full">立即重新采集</span><span class="bt-mini">立即重采</span>';}
+     if(!j.ok){pvAsk('重新采集失败',j.error||'未知错误',false,'知道了',null,true);return;}
+     msg('已重新采集 '+j.name+'（'+Math.round(j.size/1024)+' KB）');
+     pvIdx=j.new_index||0;pvTotal=j.total||pvTotal;
+     pvRotAnchor=-1;pvLoad();
+   }).catch(function(e){
+     if(btn){btn.disabled=false;btn.innerHTML='<span class="bt-full">立即重新采集</span><span class="bt-mini">立即重采</span>';}
+     pvAsk('重新采集失败',String(e),false,'知道了',null,true);
+   });
+}
+function pvBadDelete(){
+  pvBadHide();
+  fetch(BASE+'/_image/delete_broken',{method:'POST',
+    headers:{'Content-Type':'application/x-www-form-urlencoded'},
+    body:'cat='+encodeURIComponent(pvP)+'&i='+pvIdx})
+   .then(function(r){return r.json()}).then(function(j){
+     if(!j.ok){pvAsk('删除失败',j.error||'未知错误',false,'知道了',null,true);return;}
+     if(pvTotal>0)pvTotal=Math.max(0,pvTotal-1);
+     pvIdx=j.new_index||0;pvRotAnchor=-1;pvLoad();
+   }).catch(function(e){pvAsk('删除失败',String(e),false,'知道了',null,true)});
+}
+/* 深度扫描后台进度：每 2 秒轮询，直到拿到结果或超时兜底 */
+function rpDeepPoll(cb){
+  var n=0;
+  var tick=function(){
+    fetch(BASE+'/_deep_scan/status',{cache:'no-store'})
+     .then(function(r){return r.json()}).then(function(s){
+       if(!s.ok||!s.running||s.result||++n>900){cb(s||{});return;}
+       setTimeout(tick,2000);
+     }).catch(function(){if(++n>900){cb({});return;}setTimeout(tick,3000)});
+  };
+  tick();
+}
+function rpDeepText(j,res){
+  var d=(res&&res.result)||{};
+  var s='补拉黑：新拉黑 '+(j.added||0)+' 个 ID（黑名单共 '+(j.total||0)+' 个）；\\n'
+       +'全局清理：删除 '+(j.removed||0)+' 张；\\n';
+  if(!d.ok)s+='深度扫描失败：'+((d&&d.error)||'未知错误');
+  else s+='坏图清理：删除 '+(d.bad_removed||0)+' 张、清记录 '+(d.bad_records||0)
+          +' 条（共扫描 '+(d.bad_scanned||0)+' 张）。\\n同步清理失效下载记录 '
+          +((j.records_removed||0)+(d.bad_records||0))+' 条。';
+  return s;
+}
 /* 魔术师：① 把「imageid.list.txt 有记录但文件已被外部删除」的 ID 补入黑名单；
    ② 全局删除所有分类和备份目录里 ID 已进黑名单的采集图（自传图无 ID，不会被删） */
 function pvMagic(){
   var btn=document.getElementById('pvMagic');if(!btn||btn.disabled)return;
   var tip=CLEANUP_UPLOADS
-    ? '采集图会加入黑名单；自传图按内容指纹记录墓碑。其他目录里的同一张图会一起删除。'
-    : '加入全局黑名单，其他目录里的同一张采集图也会一起删除，以后采集任务扫到自动跳过。自传图只删当前这一张。';
-  var normalDesc='① 扫描所有分类，把已下载但文件已不在的条目补入全局黑名单并清理失效下载记录；② 全局删除所有分类和备份目录里已进黑名单的图片。'
-    +(CLEANUP_UPLOADS?'③ 同时按内容指纹清理之前删过的自传图副本。':'你自己上传的图片不会被删除。');
+    ? '采集图会加入黑名单；自传图按内容指纹记录墓碑。副本会一起删除。'
+    : '加入全局黑名单，其他副本也会一起删除。自传图只删当前这一张。';
+  var normalDesc='① 补录全局黑名单并清理失效下载记录；\\n② 全局清理已进黑名单的图片；\\n③ '
+    +(DEEP_SCAN_ENABLED?'深度检测并清理损坏图片（逐张解码，后台执行）':'按容器尾标记清理损坏的图片和下载记录')
+    +(CLEANUP_UPLOADS?'；\\n④ 按内容指纹清理删除过的自传图副本。':'。\\n自传图不会被删除。');
   var run=function(){
     var old=btn.title||'魔术师';btn.disabled=true;btn.title='处理中…';
     fetch(BASE+'/_image/magician',{method:'POST',
@@ -4466,17 +5450,29 @@ function pvMagic(){
      .then(function(r){return r.json()}).then(function(j){
        btn.disabled=false;btn.title=old;
        if(!j.ok){pvAsk('魔术师失败',j.error||'未知错误',false,'知道了',null);return;}
+       if(j.deep_pending){
+         pvAsk('魔术师 · 深度扫描已启动',
+           '前两步已完成。坏图检测正在后台逐张进行，可继续使用页面，完成后会提示结果。',
+           false,'知道了',function(){rpDeepPoll(function(s){
+             pvAsk('魔术师完成（深度扫描）',rpDeepText(j,s),false,'知道了',function(){pvLoad()});
+           })});
+         return;
+       }
+       if(j.deep_busy){
+         pvAsk('魔术师', '已有深度扫描在后台运行，请等它结束后再试。',false,'知道了',null);return;
+       }
        /* 当前接口图片被删后重新取总数、回到第一张，避免数字错位 */
        pvTotal=j.remaining;pvIdx=0;
        pvAsk('魔术师完成',
-         '补拉黑：新拉黑 '+j.added+' 个 ID（黑名单共 '+j.total+' 个）；全局清理：共删除 '+j.removed+' 张（采集图 '+j.collected_removed+' / 自传图 '+j.upload_removed+'；当前接口 '+j.in_category+' 张，备份目录 '+j.in_backup+' 张）；同步清理失效下载记录 '+j.records_removed+' 条'+(j.failed?('，失败 '+j.failed+' 张'):'')+'。',
+         '补拉黑：新拉黑 '+j.added+' 个 ID（黑名单共 '+j.total+' 个）；\\n全局清理：共删除 '+j.removed+' 张（采集图 '+j.collected_removed+' / 自传图 '+j.upload_removed+'；当前接口 '+j.in_category+' 张，备份目录 '+j.in_backup+' 张）；\\n坏图清理：删除 '+(j.bad_removed||0)+' 张、清记录 '+(j.bad_records||0)+' 条；\\n同步清理失效下载记录 '+j.records_removed+' 条。',
          false,'知道了',function(){pvLoad()});
      }).catch(function(e){btn.disabled=false;btn.title=old;pvAsk('魔术师失败',String(e),false,'知道了',null)});
   };
-  var ask=function(est){
+  var ask=function(est,deepEst){
+    if(DEEP_SCAN_ENABLED)normalDesc+='\\n预估全库深度扫描约 '+deepEst+' 秒，后台执行，可中途离开页面。';
     if(est>=50){
       pvAsk('大批量清理 · 请确认',
-        '本次预计清理约 '+est+' 张已拉黑的图片（各分类目录与备份目录中的副本），删除后不可恢复。'+tip,
+        '本次预计清理约 '+est+' 张图片（已拉黑的副本 + 已损坏图），删除后不可恢复。\\n'+tip,
         false,'确认清理 '+est+' 张',run,true);
     }else{
       pvAsk('魔术师 · 批量拉黑并清理',normalDesc,false,'开始',run);
@@ -4485,8 +5481,66 @@ function pvMagic(){
   /* 先只读预估清理量，量大时升级为红色警告；统计失败仍按普通确认执行，不阻断功能 */
   fetch(BASE+'/_consistency',{cache:'no-store'})
     .then(function(r){return r.json()})
-    .then(function(j){ask((j.in_blacklist_with_file||0)+(j.backup_blacklist_hits||0))})
-    .catch(function(){ask(0)});
+    .then(function(j){ask((j.in_blacklist_with_file||0)+(j.backup_blacklist_hits||0)+(j.broken_images||0),j.deep_est||0)})
+    .catch(function(){ask(0,0)});
+}
+/* 自定义接口管理：新建/编辑/删除多个文件夹聚合接口 */
+var CA_CATS=[],CA_EDIT_OLD='';
+function caMsg(t,c){var e=document.getElementById('caMsg');if(e){e.textContent=t;e.className=t?'cfgmsg show '+(c||''):'cfgmsg';}}
+function caLoadCats(cb){
+  fetch(BASE+'/_custom_apis',{cache:'no-store'})
+   .then(function(r){return r.json()}).then(function(j){
+     if(!j.ok){caMsg('读取文件夹列表失败','warn');return;}
+     CA_CATS=j.categories||[];cb();
+   }).catch(function(e){caMsg('读取失败：'+e,'warn')});
+}
+function caOpenEdit(name,folders,tags){
+  caLoadCats(function(){
+    var box=document.getElementById('caFolders');
+    box.innerHTML=(CA_CATS.length?CA_CATS.map(function(n){
+      var on=(folders||[]).indexOf(n)>=0;
+      return '<label class="ca-folder"><input type="checkbox" value="'+n+'"'+(on?' checked':'')+'>'+n+'</label>';
+    }).join(''):'<span class="kv">图库里还没有文件夹</span>');
+    document.getElementById('caName').value=name||'';
+    document.getElementById('caTags').value=tags||'';
+    CA_EDIT_OLD=name||'';
+    document.getElementById('caEditor').style.display='flex';
+    caMsg('','');
+    document.getElementById('caName').focus();
+  });
+}
+document.getElementById('caNew').onclick=function(e){e.preventDefault();e.stopPropagation();var d=this.closest('details');if(d)d.open=true;caOpenEdit('',[]);};
+document.getElementById('caCancel').onclick=function(){document.getElementById('caEditor').style.display='none';caMsg('','')};
+document.getElementById('caSave').onclick=function(){
+  var btn=this,name=document.getElementById('caName').value.trim();
+  if(!name){caMsg('请填写接口名','warn');return;}
+  var picked=[];
+  [].forEach.call(document.querySelectorAll('#caFolders input:checked'),function(x){picked.push(x.value)});
+  if(picked.length<2){caMsg('请至少选择两个文件夹','warn');return;}
+  btn.disabled=true;caMsg('正在保存…','');
+  var body='name='+encodeURIComponent(name)+'&old='+encodeURIComponent(CA_EDIT_OLD)
+    +'&tags='+encodeURIComponent(document.getElementById('caTags').value.trim())
+    +picked.map(function(f){return '&folders='+encodeURIComponent(f)}).join('');
+  fetch(BASE+'/_custom_apis/save',{method:'POST',
+    headers:{'Content-Type':'application/x-www-form-urlencoded'},body:body})
+   .then(function(r){return r.json()}).then(function(j){
+     btn.disabled=false;
+     if(!j.ok){caMsg('保存失败：'+(j.error||'未知错误'),'warn');return;}
+     location.reload();
+   }).catch(function(e){btn.disabled=false;caMsg('请求失败：'+e,'warn')});
+};
+function caDel(name){
+  if(!window.mfAsk){window.location.reload();return;}
+  window.mfAsk('删除自定义接口','确定删除「'+name+'」吗？\\n只删除这个聚合接口，不会删除任何文件夹和图片。',
+    '确认删除',function(){
+      fetch(BASE+'/_custom_apis/delete',{method:'POST',
+        headers:{'Content-Type':'application/x-www-form-urlencoded'},
+        body:'name='+encodeURIComponent(name)})
+       .then(function(r){return r.json()}).then(function(j){
+         if(!j.ok){window.mfAsk('删除失败',j.error||'未知错误','知道了',null);return;}
+         location.reload();
+       }).catch(function(e){window.mfAsk('删除失败',String(e),'知道了',null)});
+    },true);
 }
 /* Copy buttons: delegated binding + clipboard API -> execCommand -> selectable box.
    The fnOS App embeds this page in an iframe where clipboard-write is often
@@ -4509,10 +5563,10 @@ function copyUrl(btn){
   var tx=btn.querySelector('.at'),old=tx?tx.textContent:(btn.textContent||'随机图 API');
   btn.style.minWidth=btn.offsetWidth+'px'; /* lock width so the border won't shrink on short labels */
   function done(){
-    if(tx)tx.textContent='已复制';
+    if(tx)tx.textContent='已复制';else btn.textContent='已复制';
     btn.classList.add('copied');
     cpToast('链接已复制');
-    setTimeout(function(){if(tx)tx.textContent=old;btn.classList.remove('copied')},1600);
+    setTimeout(function(){if(tx)tx.textContent=old;else btn.textContent=old;btn.classList.remove('copied')},1600);
   }
   function legacy(){
     var ta=document.createElement('textarea');
@@ -4532,8 +5586,8 @@ function copyUrl(btn){
       act.appendChild(box);
     }
     box.style.display='block';box.focus();box.select();
-    if(tx)tx.textContent='长按上方地址复制';
-    setTimeout(function(){if(tx)tx.textContent=old},5000);
+    if(tx)tx.textContent='长按上方地址复制';else btn.textContent='长按上方地址复制';
+    setTimeout(function(){if(tx)tx.textContent=old;else btn.textContent=old},5000);
   }
   function fallback(){if(legacy()){done()}else{manual()}}
   if(navigator.clipboard&&navigator.clipboard.writeText){
@@ -4545,11 +5599,21 @@ document.addEventListener('click',function(e){
   while(b&&b!==document){
     if(b.getAttribute){
       var p=b.getAttribute('data-p');
+      var cls=' '+(b.className||'')+' ';
       if(p!==null&&p!==undefined){
-        var cls=' '+(b.className||'')+' ';
         if(b.tagName==='A'&&cls.indexOf(' pv ')>=0){e.preventDefault();pvShow(p,parseInt(b.getAttribute('data-n'),10)||0);return;}
         if(b.tagName==='BUTTON'&&cls.indexOf(' cp ')>=0){copyUrl(b);return;}
       }
+      if(b.tagName==='BUTTON'&&cls.indexOf(' ca-edit ')>=0){
+        var nm=b.getAttribute('data-ca')||'';
+        fetch(BASE+'/_custom_apis',{cache:'no-store'}).then(function(r){return r.json()})
+         .then(function(j){
+           var f=[],t='';(j.apis||[]).some(function(a){if(a.name===nm){f=a.folders||[];t=a.tags||'';return true}return false});
+           caOpenEdit(nm,f,t);
+         }).catch(function(){caOpenEdit(nm,[])});
+        return;
+      }
+      if(b.tagName==='BUTTON'&&cls.indexOf(' ca-del ')>=0){caDel(b.getAttribute('data-ca')||'');return;}
     }
     b=b.parentNode;
   }
@@ -4574,17 +5638,45 @@ function cfgMsg(t,c){var e=document.getElementById('cfgmsg');if(!e)return;e.text
     if(window.rpTheme)window.rpTheme(v);
   };
 })();
+var deepRiskAck=false;
+function cfgDeepConfirm(onYes,onCancel){
+  var box=document.getElementById('mfCfm');
+  if(!box){if(onYes)onYes();return;}
+  box.classList.add('risk');
+  document.getElementById('mfCfmt').textContent='风险提示';
+  document.getElementById('mfCfmt').style.color='#d92d20';
+  document.getElementById('mfCfmd').textContent='开启后，魔术师和一致性体检会逐张解码检测全部图片。图片多或主机配置低时可能耗时很久甚至宕机。\\n扫描按小批量执行并保存进度，中断后可继续；随时关掉开关即可回到快速模式。\\n确认开启后请点击上方「保存并应用」生效。';
+  document.getElementById('mfYes').textContent='确认开启';
+  document.getElementById('mfNo').textContent='暂不开启';
+  box.style.display='flex';
+  document.getElementById('mfNo').onclick=function(){box.style.display='none';if(onCancel)onCancel();};
+  document.getElementById('mfYes').onclick=function(){box.style.display='none';if(onYes)onYes();};
+}
+(function(){
+  var chk=document.getElementById('f_deep_scan');if(!chk)return;
+  chk.onchange=function(){
+    if(this.checked&&!DEEP_SCAN_ENABLED&&!deepRiskAck){
+      var self=this;self.checked=false;
+      cfgDeepConfirm(function(){self.checked=true;deepRiskAck=true;});
+    }
+  };
+})();
 document.getElementById('save').onclick=function(){
-  var btn=this;btn.disabled=true;cfgMsg('正在保存…','');
+  var btn=this;
+  var deepOn=document.getElementById('f_deep_scan').checked;
+  var saveCfg=function(){
+  btn.disabled=true;cfgMsg('正在保存…','');
   var enc=encodeURIComponent;
   var body='port='+enc(document.getElementById('f_port').value)
     +'&image_root='+enc(document.getElementById('f_root').value)
     +'&cache_ttl='+enc(document.getElementById('f_ttl').value)
-    +'&cleanup_uploads='+(document.getElementById('f_cleanup_uploads').checked?'1':'0');
+    +'&cleanup_uploads='+(document.getElementById('f_cleanup_uploads').checked?'1':'0')
+    +'&deep_scan='+(deepOn?'1':'0');
   fetch(BASE+'/_config',{method:'POST',headers:{'Content-Type':'application/x-www-form-urlencoded'},body:body})
    .then(function(r){return r.json()}).then(function(j){
      btn.disabled=false;
      if(!j.ok){var t='保存失败：'+(j.error||'未知错误')+'（本次未保存任何设置）';cfgMsg(t,'warn');return;}
+     DEEP_SCAN_ENABLED=deepOn;
      cfgMsg('已保存并生效：图库 '+j.image_root+' · 缓存 '+j.cache_ttl+' 秒','ok');
      if(j.restart){
        cfgMsg('端口已改为 '+j.port+'，正在重启服务…','ok');
@@ -4596,6 +5688,11 @@ document.getElementById('save').onclick=function(){
        setTimeout(function(){location.reload()},900);
      }
    }).catch(function(e){btn.disabled=false;var t='请求失败：'+e;cfgMsg(t,'warn')});
+  };
+  if(deepOn&&!DEEP_SCAN_ENABLED&&!deepRiskAck){
+    cfgDeepConfirm(function(){deepRiskAck=true;saveCfg();});return;
+  }
+  saveCfg();
 };
 document.getElementById('reload').onclick=function(){
   var btn=this;btn.disabled=true;cfgMsg('正在重新扫描图库…','');
@@ -4646,6 +5743,7 @@ document.getElementById('reload').onclick=function(){
        if(j.recorded_no_file)issues.push('有 '+j.recorded_no_file+' 条下载记录找不到对应文件（魔术师会补拉黑并清理记录）');
        if(j.file_no_record)issues.push('有 '+j.file_no_record+' 张采集图没有下载记录（多为手动复制）');
        if(j.backup_blacklist_hits)issues.push('备份目录里有 '+j.backup_blacklist_hits+' 个已拉黑的图片（魔术师会清理）');
+       if(j.broken_images===null)issues.push('深度坏图扫描正在后台进行，完成后再查看坏图数量');
        if(!issues.length){detail='正常：索引、删除、拉黑三者一致。';cls='ok';setIcon('ok');return;}
        detail='不正常，发现 '+issues.length+' 项待处理：'+nl+'• '+issues.join(nl+'• ');cls='warn';setIcon('bad');
      }).catch(function(e){b.disabled=false;detail='请求失败：'+e;cls='warn';setIcon('bad')});
@@ -5056,6 +6154,8 @@ poll();
   fab.innerHTML=PV_ICO_MAGIC+'<span class="mfab-t">魔术师</span>';
   function mfAsk(title,desc,okText,onYes,danger){
     var box=document.getElementById('mfCfm'),ct=document.getElementById('mfCfmt');
+    box.classList.remove('risk');
+    document.getElementById('mfNo').textContent='取消';
     ct.textContent=title;ct.style.color=danger?'#d92d20':'';
     document.getElementById('mfCfmd').textContent=desc;
     document.getElementById('mfYes').textContent=okText||'确定';
@@ -5063,6 +6163,7 @@ poll();
     document.getElementById('mfNo').onclick=function(){box.style.display='none';};
     document.getElementById('mfYes').onclick=function(){box.style.display='none';if(onYes)onYes();};
   }
+  window.mfAsk=mfAsk;   /* 供自定义接口删除确认复用 */
   function mfRun(){
     if(fab.disabled)return;
     var old=fab.title;fab.disabled=true;fab.title='处理中…';
@@ -5071,27 +6172,40 @@ poll();
      .then(function(r){return r.json()}).then(function(j){
        fab.disabled=false;fab.title=old;
        if(!j.ok){mfAsk('魔术师失败',j.error||'未知错误','知道了',null);return;}
+       if(j.deep_pending){
+         mfAsk('魔术师 · 深度扫描已启动',
+           '前两步已完成。坏图检测正在后台逐张进行，可继续使用页面，完成后会提示结果。',
+           '知道了',function(){rpDeepPoll(function(s){
+             mfAsk('魔术师完成（深度扫描）',rpDeepText(j,s),'知道了',function(){location.reload()});
+           })});
+         return;
+       }
+       if(j.deep_busy){
+         mfAsk('魔术师','已有深度扫描在后台运行，请等它结束后再试。','知道了',null);return;
+       }
        mfAsk('魔术师完成',
-         '补拉黑：新拉黑 '+j.added+' 个 ID（黑名单共 '+j.total+' 个）；全局清理：共删除 '+j.removed+' 张（采集图 '+j.collected_removed+' / 自传图 '+j.upload_removed+'；备份目录 '+j.in_backup+' 张）；同步清理失效下载记录 '+j.records_removed+' 条'+(j.failed?('，失败 '+j.failed+' 张'):'')+'。',
+         '补拉黑：新拉黑 '+j.added+' 个 ID（黑名单共 '+j.total+' 个）；\\n全局清理：共删除 '+j.removed+' 张（采集图 '+j.collected_removed+' / 自传图 '+j.upload_removed+'；备份目录 '+j.in_backup+' 张）；\\n坏图清理：删除 '+(j.bad_removed||0)+' 张、清记录 '+(j.bad_records||0)+' 条；\\n同步清理失效下载记录 '+j.records_removed+' 条。',
          '知道了',function(){location.reload()});
      }).catch(function(e){fab.disabled=false;fab.title=old;mfAsk('魔术师失败',String(e),'知道了',null)});
   }
   function mfMagic(){
     var tip=CLEANUP_UPLOADS
-      ? '采集图会加入黑名单；自传图按内容指纹记录墓碑，其他目录里的同一张图会一起删除。'
-      : '加入全局黑名单，所有分类和备份目录里的同一张采集图都会一起删除，以后采集任务扫到自动跳过。自传图不受影响。';
-    var normalDesc='① 扫描所有分类，把已下载但文件已不在的条目补入全局黑名单并清理失效下载记录；② 全局删除所有分类和备份目录里已进黑名单的图片。'
-      +(CLEANUP_UPLOADS?'③ 同时按内容指纹清理之前删过的自传图副本。':'');
-    var ask=function(est){
+      ? '采集图会加入黑名单；自传图按内容指纹记录墓碑，副本会一起删除。'
+      : '加入全局黑名单，所有副本都会一起删除。自传图不受影响。';
+    var normalDesc='① 补录全局黑名单并清理失效下载记录；\\n② 全局清理已进黑名单的图片；\\n③ '
+      +(DEEP_SCAN_ENABLED?'深度检测并清理损坏图片（逐张解码，后台执行）':'按容器尾标记清理损坏的图片和下载记录')
+      +(CLEANUP_UPLOADS?'；\\n④ 按内容指纹清理删除过的自传图副本。':'');
+    var ask=function(est,deepEst){
+      if(DEEP_SCAN_ENABLED)normalDesc+='\\n预估全库深度扫描约 '+deepEst+' 秒，后台执行，可中途离开页面。';
       if(est>=50)mfAsk('大批量清理 · 请确认',
-        '本次预计清理约 '+est+' 张已拉黑的图片（各分类目录与备份目录中的副本），删除后不可恢复。'+tip,
+        '本次预计清理约 '+est+' 张图片（已拉黑的副本 + 已损坏图），删除后不可恢复。\\n'+tip,
         '确认清理 '+est+' 张',mfRun,true);
       else mfAsk('魔术师 · 批量拉黑并清理',normalDesc,'开始',mfRun);
     };
     fetch(BASE+'/_consistency',{cache:'no-store'})
       .then(function(r){return r.json()})
-      .then(function(j){ask((j.in_blacklist_with_file||0)+(j.backup_blacklist_hits||0))})
-      .catch(function(){ask(0)});
+      .then(function(j){ask((j.in_blacklist_with_file||0)+(j.backup_blacklist_hits||0)+(j.broken_images||0),j.deep_est||0)})
+      .catch(function(){ask(0,0)});
   }
   fab.onclick=mfMagic;
 })();
@@ -5112,26 +6226,55 @@ def index_page(host_header, cfg, base=""):
                     % html.escape(err))
         else:
             encoded = quote(name)
-            acts = ('<a class="pv" href="%s/%s" data-p="%s" data-n="%d" target="_blank" title="预览"><svg class="ai" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2.036 12.322a1.012 1.012 0 0 1 0-.639C3.423 7.51 7.36 4.5 12 4.5c4.638 0 8.573 3.007 9.963 7.178.07.207.07.431 0 .639C20.577 16.49 16.64 19.5 12 19.5c-4.638 0-8.573-3.007-9.963-7.178Z"/><path d="M15 12a3 3 0 1 1-6 0 3 3 0 0 1 6 0Z"/></svg><span class="at">预览</span></a>'
-                    '<button class="cp" data-p="%s" data-seq="1" title="顺序图 API"><svg class="ai" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M10 12h11"/><path d="M10 18h11"/><path d="M10 6h11"/><path d="M4 10h2"/><path d="M4 6h1v4"/><path d="M6 18H4c0-1 2-2 2-3s-1-1.5-2-1"/></svg><span class="at">顺序图 API</span><svg class="ac" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m4.5 12.75 6 6 9-13.5"/></svg></button>'
-                    '<button class="cp" data-p="%s" title="随机图 API"><svg class="ai" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m18 14 4 4-4 4"/><path d="m18 2 4 4-4 4"/><path d="M2 18h1.973a4 4 0 0 0 3.3-1.7l5.454-8.6a4 4 0 0 1 3.3-1.7H22"/><path d="M2 6h1.972a4 4 0 0 1 3.6 2.2"/><path d="M22 18h-6.041a4 4 0 0 1-3.3-1.8l-.359-.45"/></svg><span class="at">随机图 API</span><svg class="ac" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m4.5 12.75 6 6 9-13.5"/></svg></button>'
+            acts = ('<a class="pv" href="%s/%s" data-p="%s" data-n="%d" target="_blank" title="预览"><svg class="ai" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2.036 12.322a1.012 1.012 0 0 1 0-.639C3.423 7.51 7.36 4.5 12 4.5c4.638 0 8.573 3.007 9.963 7.178.07.207.07.431 0 .639C20.577 16.49 16.64 19.5 12 19.5c-4.638 0-8.573-3.007-9.963-7.178Z"/><path d="M15 12a3 3 0 1 1-6 0 3 3 0 0 1 6 0Z"/></svg><span class="at">预览</span></a>'
+                    '<button class="cp" data-p="%s" data-seq="1" title="顺序图 API"><svg class="ai" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M10 12h11"/><path d="M10 18h11"/><path d="M10 6h11"/><path d="M4 10h2"/><path d="M4 6h1v4"/><path d="M6 18H4c0-1 2-2 2-3s-1-1.5-2-1"/></svg><span class="at">顺序图 API</span><svg class="ac" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m4.5 12.75 6 6 9-13.5"/></svg></button>'
+                    '<button class="cp" data-p="%s" title="随机图 API"><svg class="ai" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m18 14 4 4-4 4"/><path d="m18 2 4 4-4 4"/><path d="M2 18h1.973a4 4 0 0 0 3.3-1.7l5.454-8.6a4 4 0 0 1 3.3-1.7H22"/><path d="M2 6h1.972a4 4 0 0 1 3.6 2.2"/><path d="M22 18h-6.041a4 4 0 0 1-3.3-1.8l-.359-.45"/></svg><span class="at">随机图 API</span><svg class="ac" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m4.5 12.75 6 6 9-13.5"/></svg></button>'
                     % (html.escape(base), html.escape(encoded),
                        html.escape(encoded), count, html.escape(encoded), html.escape(encoded)))
             note = ('<div class="note kv">目录为空，或图片格式不被支持。</div>'
                     if count == 0 else "")
         rows.append(
-            '<div class="api"><div class="name"><code>/%s</code></div>'
+            '<div class="api"><div class="name"><code>%s</code></div>'
             '<div class="num">%d 张</div><div class="acts">%s</div>%s</div>'
             % (html.escape(name), count, acts, note)
         )
+    custom_rows = []
+    custom_tags = load_custom_api_tags()
+    for name in sorted(load_custom_apis()):
+        pool, folders = custom_api_pool(name, cats)
+        encoded = quote(name)
+        tag_text = (custom_tags.get(name) or "").strip()
+        acts = ('<button class="ca-edit" data-ca="%s" title="编辑"><svg class="ai" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 20h9"/><path d="M16.5 3.5a2.121 2.121 0 0 1 3 3L7 19l-4 1 1-4L16.5 3.5z"/></svg><span class="at">编辑</span></button>'
+                '<button class="ca-del" data-ca="%s" title="删除"><svg class="ai" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 6h18"/><path d="M8 6V4h8v2"/><path d="M19 6l-1 14H6L5 6"/><path d="M10 11v6M14 11v6"/></svg><span class="at">删除</span></button>'
+                % (html.escape(name), html.escape(name)))
+        if not _scan_errors:
+            acts += (
+                '<a class="pv" href="%s/%s" data-p="%s" data-n="%d" target="_blank" title="预览"><svg class="ai" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2.036 12.322a1.012 1.012 0 0 1 0-.639C3.423 7.51 7.36 4.5 12 4.5c4.638 0 8.573 3.007 9.963 7.178.07.207.07.431 0 .639C20.577 16.49 16.64 19.5 12 19.5c-4.638 0-8.573-3.007-9.963-7.178Z"/><path d="M15 12a3 3 0 1 1-6 0 3 3 0 0 1 6 0Z"/></svg><span class="at">预览</span></a>'
+                '<button class="cp" data-p="%s" data-seq="1" title="顺序图 API"><svg class="ai" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M10 12h11"/><path d="M10 18h11"/><path d="M10 6h11"/><path d="M4 10h2"/><path d="M4 6h1v4"/><path d="M6 18H4c0-1 2-2 2-3s-1-1.5-2-1"/></svg><span class="at">顺序图 API</span><svg class="ac" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m4.5 12.75 6 6 9-13.5"/></svg></button>'
+                '<button class="cp" data-p="%s" title="随机图 API"><svg class="ai" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m18 14 4 4-4 4"/><path d="m18 2 4 4-4 4"/><path d="M2 18h1.973a4 4 0 0 0 3.3-1.7l5.454-8.6a4 4 0 0 1 3.3-1.7H22"/><path d="M2 6h1.972a4 4 0 0 1 3.6 2.2"/><path d="M22 18h-6.041a4 4 0 0 1-3.3-1.8l-.359-.45"/></svg><span class="at">随机图 API</span><svg class="ac" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m4.5 12.75 6 6 9-13.5"/></svg></button>'
+                % (html.escape(base), html.escape(encoded), html.escape(encoded),
+                   len(pool or []), html.escape(encoded), html.escape(encoded)))
+        custom_rows.append(
+            '<div class="api ca-api"><div class="name"><code>%s</code></div>'
+            '<div class="num">%d 张</div>'
+            '<div class="ca-mbar"><span class="ca-tag ca-mtag">%s</span><div class="acts">%s</div></div>'
+            '<div class="note kv"><span class="ca-tag ca-dtag">%s</span><span class="ca-dsep"> · </span>已聚合：%s</div></div>'
+            % (html.escape(name), len(pool or []),
+               html.escape(tag_text or "聚合文件夹"), acts,
+               html.escape(tag_text or "聚合文件夹"),
+               html.escape("、".join(folders or [])) or "(无有效文件夹)"))
     if "" in cats:
         rows.append('<div class="api"><div class="name"><code>根目录散图</code></div>'
                     '<div class="num">%d 张</div>'
                     '<div class="acts kv">放在根目录下、不属于任何分类</div></div>'
                     % len(cats[""]))
-    if not rows:
-        rows.append('<div class="api kv">还没有找到图片。'
-                    '在图片根目录里新建子文件夹并放入图片即可。</div>')
+    auto_rows = rows
+    if not rows and not custom_rows:
+        auto_rows.append('<div class="api kv">还没有找到图片。'
+                         '在图片根目录里新建子文件夹并放入图片即可。</div>')
+    custom_count = len(custom_rows)
+    if not custom_rows:
+        custom_rows = ['<div class="api kv">还没有聚合接口。点右上角圆形「+」按钮，把多个文件夹聚合成一个接口。</div>']
     stored = ""
     try:
         with open(CONFIG_PATH, "r", encoding="utf-8") as fh:
@@ -5159,9 +6302,13 @@ def index_page(host_header, cfg, base=""):
         base=base, gateway="true" if base else "false",
         apicount=len([n for n in cats if n]),
         imgcount=sum(len(v) for v in cats.values()),
-        ttl=cfg["cache_ttl"], rows="\n".join(rows),
+        ttl=cfg["cache_ttl"], rows="\n".join(custom_rows),
+        autoRows="\n".join(auto_rows), autocount=len(auto_rows),
+        customcount=custom_count,
         cupchecked=" checked" if cfg.get("cleanup_uploads") else "",
         cleanupuploads="true" if cfg.get("cleanup_uploads") else "false",
+        deepchecked=" checked" if cfg.get("deep_scan") else "",
+        deepenabled="true" if cfg.get("deep_scan") else "false",
     ).encode("utf-8")
 
 
@@ -5268,6 +6415,7 @@ class Handler(BaseHTTPRequestHandler):
         ttl = valid_ttl(val("cache_ttl")) or 30
         theme = cfg["theme"]  # 主题由各设备本地保存，配置保存不再改动它
         cleanup_uploads = 1 if val("cleanup_uploads") in ("1", "true", "on", "yes") else 0
+        deep_scan = 1 if val("deep_scan") in ("1", "true", "on", "yes") else 0
         if port != old_port:
             s = socket.socket()
             try:
@@ -5278,7 +6426,7 @@ class Handler(BaseHTTPRequestHandler):
             finally:
                 s.close()
         new = {"image_root": root, "port": port, "cache_ttl": ttl, "theme": theme,
-               "cleanup_uploads": cleanup_uploads}
+               "cleanup_uploads": cleanup_uploads, "deep_scan": deep_scan}
         try:
             save_config(new)
         except OSError as exc:
@@ -5365,6 +6513,89 @@ class Handler(BaseHTTPRequestHandler):
                                "now": time.strftime("%H:%M"),
                                "weekday": str(time.localtime().tm_wday + 1),
                                "api_key_set": key_set, "sfw_only": not key_set})
+
+    def handle_custom_api_save(self, form):
+        def first(key):
+            return (form.get(key) or [""])[0].strip()
+        name = first("name")
+        old = first("old")
+        ok, err = custom_api_name_valid(name, old)
+        if not ok:
+            return self.send_json({"ok": False, "error": err}, 400)
+        cats = categories()
+        folders = []
+        for raw in form.get("folders") or []:
+            raw = (raw or "").strip()
+            if not raw:
+                continue
+            real, _amb = resolve_category(raw, cats)
+            if real is None:
+                return self.send_json(
+                    {"ok": False, "error": "文件夹不存在或不可读：%s" % raw}, 400)
+            if real not in folders:
+                folders.append(real)
+        if len(folders) < 2:
+            return self.send_json({"ok": False, "error": "请至少选择两个文件夹"}, 400)
+        customs = load_custom_apis()
+        if old and old != name:
+            for key in list(customs):
+                if key == old or key.casefold() == old.casefold():
+                    del customs[key]
+        customs[name] = folders
+        try:
+            save_custom_apis(customs)
+        except OSError as exc:
+            return self.send_json({"ok": False, "error": "配置写入失败：%s" % exc}, 500)
+        try:
+            tags = load_custom_api_tags()
+            # 改名时先把旧标签迁到新名下，避免不传 tags 键导致标签丢失。
+            carried = None
+            if old and old != name:
+                for key in list(tags):
+                    if key == old or key.casefold() == old.casefold():
+                        carried = tags.pop(key)
+            if "tags" in form:
+                # 只有 form 里确实带 tags 键才更新（前端清空时传 tags=）；
+                # 旧客户端/直接调用没带该键时沿用迁移来的旧标签。
+                tag = first("tags").replace("\n", " ").replace("\r", " ")[:128]
+                if tag:
+                    tags[name] = tag
+                else:
+                    tags.pop(name, None)
+            elif carried:
+                tags[name] = carried
+            save_custom_api_tags(tags)
+        except OSError as exc:
+            return self.send_json({"ok": False, "error": "标签写入失败：%s" % exc}, 500)
+        log("custom api saved: %s -> %s" % (name, ", ".join(folders)))
+        return self.send_json({"ok": True, "name": name, "folders": folders,
+                               "count": len(custom_api_pool(name, cats)[0] or [])})
+
+    def handle_custom_api_delete(self, form):
+        name = (form.get("name") or [""])[0].strip()
+        customs = load_custom_apis()
+        hit = None
+        for key in customs:
+            if key == name or key.casefold() == name.casefold():
+                hit = key
+                break
+        if hit is None:
+            return self.send_json({"ok": False, "error": "接口不存在"}, 404)
+        del customs[hit]
+        try:
+            save_custom_apis(customs)
+        except OSError as exc:
+            return self.send_json({"ok": False, "error": "配置写入失败：%s" % exc}, 500)
+        try:
+            tags = load_custom_api_tags()
+            for key in list(tags):
+                if key == hit or key.casefold() == hit.casefold():
+                    del tags[key]
+            save_custom_api_tags(tags)
+        except OSError:
+            pass
+        log("custom api deleted: %s" % hit)
+        return self.send_json({"ok": True})
 
     def handle_api_key(self, form):
         """Global API Key. Blank means Wallhaven SFW-only (table rule)."""
@@ -5478,6 +6709,38 @@ class Handler(BaseHTTPRequestHandler):
             return self.send_json({"ok": False, "error": payload}, 400)
         return self.send_json(payload)
 
+    def handle_image_delete_broken(self, form):
+        cat = self._form_val(form, "cat")
+        try:
+            idx = int(self._form_val(form, "i") or "0")
+        except ValueError:
+            idx = 0
+        ok, payload = delete_broken_preview(cat, idx)
+        if not ok:
+            return self.send_json({"ok": False, "error": payload}, 400)
+        return self.send_json(payload)
+
+    def handle_image_recollect(self, form):
+        cat = self._form_val(form, "cat")
+        try:
+            idx = int(self._form_val(form, "i") or "0")
+        except ValueError:
+            idx = 0
+        ok, payload = recollect_broken_preview(cat, idx)
+        if not ok:
+            return self.send_json({"ok": False, "error": payload}, 400)
+        return self.send_json(payload)
+
+    def handle_deep_scan_status(self):
+        cfg = load_config()
+        st = _DEEP_STATE
+        return self.send_json({
+            "ok": True, "enabled": bool(cfg.get("deep_scan")),
+            "running": bool(st["running"]), "done": st["done"],
+            "total": st["total"], "est": round(st["est"], 1),
+            "broken": st["broken"], "error": st["error"],
+            "result": st["result"]})
+
     def handle_image_magician(self, form):
         cat = self._form_val(form, "cat")
         if any_task_running():
@@ -5494,6 +6757,16 @@ class Handler(BaseHTTPRequestHandler):
             return self.send_json({"ok": False, "error": purged}, 400)
         payload.update(purged)
         payload["records_removed"] = sweep_records + purged.get("records_removed", 0)
+        # 第三步：深度扫描可能耗时很久，转后台；关闭时仍是同步快速扫
+        if _deep_enabled():
+            payload["deep_pending"] = _deep_purge_async(cat)
+            if not payload["deep_pending"]:
+                payload["deep_busy"] = True
+        else:
+            ok3, broken = purge_broken_images(cat, deep=False)
+            if ok3:
+                payload.update(broken)
+                payload["records_removed"] += broken.get("bad_records", 0)
         return self.send_json(payload)
 
     def handle_tasks_toggle(self, form):
@@ -5603,8 +6876,21 @@ class Handler(BaseHTTPRequestHandler):
                 "unreadable": {("/" + n): e for n, e in _scan_errors.items() if n},
                 "root_error": _scan_errors.get("", ""),
             })
+        if path == "/_custom_apis":
+            cats = categories()
+            out = []
+            tag_map = load_custom_api_tags()
+            for name in sorted(load_custom_apis()):
+                pool, folders = custom_api_pool(name, cats)
+                out.append({"name": name, "folders": folders or [],
+                            "tags": tag_map.get(name, ""),
+                            "count": len(pool or [])})
+            return self.send_json({"ok": True, "apis": out,
+                                   "categories": sorted(n for n in cats if n)})
         if path == "/_consistency":
             return self.send_json(consistency_check())
+        if path == "/_deep_scan/status":
+            return self.handle_deep_scan_status()
         if path == "/_preview_label":
             q = parse_qs(urlparse(self.path).query)
             cat = q.get("cat", [""])[0]
@@ -5612,7 +6898,8 @@ class Handler(BaseHTTPRequestHandler):
                 idx = int(q.get("i", ["0"])[0])
             except (ValueError, IndexError):
                 idx = 0
-            return self.send_json({"ok": True, "label": preview_image_label(cat, idx)})
+            return self.send_json({"ok": True, "label": preview_image_label(cat, idx),
+                                   "broken": preview_image_broken(cat, idx)})
         if path == "/_preview_info":
             q = parse_qs(urlparse(self.path).query)
             cat = q.get("cat", [""])[0]
@@ -5644,9 +6931,48 @@ class Handler(BaseHTTPRequestHandler):
                 "Ambiguous API '%s'. Folders differ only by case, use an exact name: %s"
                 % (name, ", ".join(sorted(ambiguous))), 409)
         if canonical is None:
-            return self.send_text(
-                "Unknown API '%s'. Available: %s (API names are case-insensitive)"
-                % (name, ", ".join(sorted(n for n in cats if n)) or "(none)"), 404)
+            pool, _folders = custom_api_pool(name, cats)
+            if pool is None:
+                return self.send_text(
+                    "Unknown API '%s'. Available: %s (API names are case-insensitive)"
+                    % (name, ", ".join(sorted(n for n in cats if n)) or "(none)"), 404)
+            if not pool:
+                return self.send_text("No images found in this API.", 404)
+            ordered = sorted(pool, key=lambda p: (_mtime_of(p), p), reverse=True)
+            query = parse_qs(urlparse(self.path).query)
+            order = query.get("order", [""])[0]
+            if order == "seq":
+                tok = query.get("t", [""])[0]
+                if not SAFE_SEQ_TOKEN.match(tok or ""):
+                    tok = SEQ_DEFAULT
+                with _seq_lock:
+                    cursors = load_seq_cursors()
+                    meta = load_seq_meta()
+                    now = time.time()
+                    if tok != SEQ_DEFAULT and tok not in cursors:
+                        created = seq_token_created(tok)
+                        if created is not None and now - created > SEQ_FIRST_USE_TTL_H * 3600:
+                            return self.send_text(
+                                "链接已过期（生成后 48 小时内未使用），请重新复制顺序图 API 地址。", 410)
+                    purge_stale_seq_tokens(cursors, meta, now)
+                    meta[tok] = now
+                    save_seq_meta(meta)
+                    client = cursors.get(tok)
+                    if not isinstance(client, dict):
+                        client = {}
+                    key = "custom:" + name.casefold()
+                    idx = client.get(key, 0) % len(ordered)
+                    client[key] = idx + 1
+                    cursors[tok] = client
+                    save_seq_cursors(cursors)
+                return self.send_image(ordered[idx])
+            if order == "recent":
+                try:
+                    idx = int(query.get("i", ["0"])[0])
+                except (ValueError, IndexError):
+                    idx = 0
+                return self.send_image(ordered[idx % len(ordered)])
+            return self.send_image(random.choice(pool))
         if not cats[canonical]:
             err = _scan_errors.get(canonical)
             if err:
@@ -5734,12 +7060,20 @@ class Handler(BaseHTTPRequestHandler):
                 return self.handle_reload()
             if path == "/_image/delete":
                 return self.handle_image_delete(form)
+            if path == "/_image/delete_broken":
+                return self.handle_image_delete_broken(form)
+            if path == "/_image/recollect":
+                return self.handle_image_recollect(form)
             if path == "/_image/rotate":
                 return self.handle_image_rotate(form)
             if path == "/_image/move":
                 return self.handle_image_move(form)
             if path == "/_image/magician":
                 return self.handle_image_magician(form)
+            if path == "/_custom_apis/save":
+                return self.handle_custom_api_save(form)
+            if path == "/_custom_apis/delete":
+                return self.handle_custom_api_delete(form)
             if path == "/_tasks/save":
                 return self.handle_tasks_save(form)
             if path == "/_tasks/delete":
