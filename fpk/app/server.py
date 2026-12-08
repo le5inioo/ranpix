@@ -19,6 +19,7 @@ page, or the built-in management page (stored in TRIM_PKGETC/config.json).
 
 import hashlib
 import html
+import http.client
 import ipaddress
 import json
 import os
@@ -41,7 +42,7 @@ from urllib.parse import parse_qs, quote, unquote, urlencode, urlparse
 
 APPNAME = "ranpix"
 APP_TITLE = "RanPix"
-VERSION = "2.4.0"
+VERSION = "2.4.1"
 DEFAULT_PORT = 18580
 GATEWAY_PREFIX = "/app/ranpix"
 SOCKET_NAME = "ranpix.sock"
@@ -328,8 +329,17 @@ def seq_token_created(tok):
 BLACKLIST_PATH = os.path.join(ETC_DIR, "blacklist.json")
 CUSTOM_API_PATH = os.path.join(ETC_DIR, "custom_apis.json")
 CUSTOM_API_TAGS_PATH = os.path.join(ETC_DIR, "custom_api_tags.json")
+PUSH_INTERVAL_PATH = os.path.join(ETC_DIR, "push_intervals.json")
+# 令牌桶：rate=每秒补充令牌数，burst=桶容量。正常轮播远低于此，仅兜底防刷。
+_RATE_LIMIT = {"enabled": True, "rate": 30.0, "burst": 60}
+_rate_buckets = {}
+_rate_lock = threading.Lock()
 _blacklist_lock = threading.RLock()
 _custom_api_lock = threading.RLock()
+_push_lock = threading.RLock()
+# 运行时节流状态；key=(客户端标识, 接口key)，value=(上次推送秒, 上次推送图片路径)
+_push_state = {}
+_push_cfg = {"mtime": None, "data": {}}
 
 
 # 每个目录的图片 ID 索引文件名。旧名 downloaded.txt / imageid.list 首次访问时自动迁移。
@@ -711,8 +721,21 @@ def consistency_check(deep=None):
     blacklist = load_blacklist()
 
     # 分类里现存的采集图 ID 集合（不含压缩备份目录）
+    # 备份目录（如 Wallhaven）会被 discover 当成普通分类扫进来，里面的图是
+    # 压缩任务生成的原图副本，文件名沿用 wallhaven-<id>，本就不写下载记录；
+    # 若不排除，会被误判成「有文件无记录」。按备份目录绝对路径排除，
+    # 与 wid_index() 用 backup_folders() 单独标记备份副本的口径一致。
+    backup_abs = set()
+    for _b in backup_folders():
+        try:
+            backup_abs.add(os.path.abspath(_b))
+        except Exception:
+            pass
     files_by_wid = {}
     for name, paths in cats.items():
+        _folder = os.path.abspath(os.path.join(root, name) if name else root)
+        if _folder in backup_abs:
+            continue
         for p in paths:
             wid = image_wid(p)
             if wid:
@@ -1702,6 +1725,108 @@ def save_custom_api_tags(data):
             pass
 
 
+def parse_push_interval(value):
+    """解析 时:分:秒 为秒数；00:00:00=0 表示不限制；格式非法返回 None。"""
+    text = (value or "").strip()
+    m = re.match(r"^(\d{1,3}):(\d{1,2}):(\d{1,2})$", text)
+    if not m:
+        return None
+    h, mi, se = (int(x) for x in m.groups())
+    if mi > 59 or se > 59:
+        return None
+    return h * 3600 + mi * 60 + se
+
+
+def format_push_interval(seconds):
+    h, rem = divmod(int(seconds or 0), 3600)
+    mi, se = divmod(rem, 60)
+    return "%02d:%02d:%02d" % (h, mi, se)
+
+
+def load_push_intervals():
+    with _push_lock:
+        try:
+            with open(PUSH_INTERVAL_PATH, "r", encoding="utf-8") as fh:
+                data = json.load(fh)
+        except (OSError, ValueError):
+            return {}
+    if not isinstance(data, dict):
+        return {}
+    out = {}
+    for k, v in data.items():
+        if not isinstance(k, str) or not isinstance(v, str):
+            continue
+        sec = parse_push_interval(v)
+        if sec is not None:
+            out[k] = format_push_interval(sec)
+    return out
+
+
+def save_push_intervals(data):
+    with _push_lock:
+        tmp = PUSH_INTERVAL_PATH + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as fh:
+            json.dump(data, fh, ensure_ascii=False, indent=2)
+        os.replace(tmp, PUSH_INTERVAL_PATH)
+        try:
+            os.chmod(PUSH_INTERVAL_PATH, 0o666)
+        except OSError:
+            pass
+        _push_cfg["mtime"] = None   # 让下次判定重载，避免同秒写入 mtime 不变
+
+
+def rate_allow(client):
+    """令牌桶：返回 (是否放行, 需等待秒数)。按客户端 IP 分桶，空闲桶定期清理。"""
+    if not _RATE_LIMIT.get("enabled"):
+        return True, 0
+    rate = float(_RATE_LIMIT["rate"])
+    burst = float(_RATE_LIMIT["burst"])
+    now = time.time()
+    with _rate_lock:
+        if len(_rate_buckets) > 2048:
+            for k in [k for k, v in _rate_buckets.items() if now - v[1] > 300]:
+                _rate_buckets.pop(k, None)
+        tokens, last = _rate_buckets.get(client, (burst, now))
+        tokens = min(burst, tokens + (now - last) * rate)
+        if tokens >= 1:
+            _rate_buckets[client] = (tokens - 1, now)
+            return True, 0
+        _rate_buckets[client] = (tokens, now)
+        return False, max(1, int((1 - tokens) / rate) + 1)
+
+
+
+def rate_refund(client):
+    """回放命中时归还令牌：仍需通过 rate_allow 检查（超限照旧 429），但不消耗配额。"""
+    if not _RATE_LIMIT.get("enabled"):
+        return
+    burst = float(_RATE_LIMIT["burst"])
+    now = time.time()
+    with _rate_lock:
+        tokens, last = _rate_buckets.get(client, (burst, now))
+        _rate_buckets[client] = (min(burst, tokens + 1.0), now)
+
+
+def push_interval_for(api_name, is_custom):
+    """返回该接口的推送间隔秒数（0=不限）。带 mtime 缓存，避免每次请求读盘。"""
+    try:
+        mt = os.path.getmtime(PUSH_INTERVAL_PATH)
+    except OSError:
+        return 0
+    with _push_lock:
+        if _push_cfg["mtime"] != mt:
+            _push_cfg["data"] = load_push_intervals()
+            _push_cfg["mtime"] = mt
+        key = ("ca:" if is_custom else "auto:") + api_name.casefold()
+        return parse_push_interval(_push_cfg["data"].get(key, "00:00:00")) or 0
+
+
+def push_cleanup_state(now):
+    """清掉 24 小时未访问的条目，避免内存无限增长。调用方须持 _push_lock。"""
+    dead = [k for k, v in _push_state.items() if now - v[0] > 86400]
+    for k in dead:
+        del _push_state[k]
+
 def custom_api_name_valid(name, old=""):
     """接口名合法性：非空、路径安全、不与内部端点/真实目录/根目录冲突。
 
@@ -2164,10 +2289,10 @@ def _fetch_fail(message, ctx=None):
 
 # ---- 采集熔断阈值（集中管理，便于按实际网络环境调整）----
 _FETCH_GUARDS = {
-    "max_dl_fail": 12,          # 连续下载失败（HTTP/业务错误）
-    "max_net_err": 6,           # 连续网络异常/超时（含搜索与下载）
+    "max_dl_fail": 24,          # 连续下载失败（HTTP/业务错误）
+    "max_net_err": 10,          # 连续网络异常/超时（含搜索与下载）
     "max_429_streak": 5,        # 连续限流冷却次数
-    "max_idle_pages": 6,        # 连续 N 页零新增 → 软/硬结束
+    "max_idle_pages": 20,       # 连续 N 页零新增 → 软/硬结束
     "max_runtime_sec": 60 * 60, # 单任务最长运行 60 分钟
     "max_total_images": 480,    # 单次任务最多采集 480 张（任务 count 上限同步为 480）
     "max_page_span": 100,       # 单次任务翻页跨度：从起始页起最多翻 100 页
@@ -2201,6 +2326,45 @@ class _LegacyFetchCtx:
 
     def wait(self, sec):
         return _cancel.wait(sec)
+
+
+_WH_PROBE_RETRY_DELAYS = (2, 4)   # 首次探测重试间隔：2s、4s（共 3 次尝试）
+_WH_PROBE_TRANSIENT = (
+    urllib.error.URLError,          # 含连接失败 / DNS / 代理异常
+    TimeoutError, socket.timeout,   # 超时
+    http.client.IncompleteRead,     # 响应被中途掐断：IncompleteRead
+    ValueError,                     # JSON 解析失败（响应截断/HTML 错误页）
+)
+
+
+def wh_search_probe(cfg, ctx=None):
+    """首次探测专用：只重试瞬时网络/解析异常，HTTPError（401/403/429）原样抛出。
+
+    重试等待走 ctx.wait，因此停止任务能立即打断；重试耗尽后把最后一次异常抛给
+    wh_collect 原有异常处理逻辑，不改变现有错误文案与收尾流程。
+    """
+    ctx = ctx or _LegacyFetchCtx()
+    last_exc = None
+    for attempt in range(len(_WH_PROBE_RETRY_DELAYS) + 1):
+        try:
+            return wh_search(1, cfg, ctx)
+        except (urllib.error.HTTPError, _FetchCancelled):
+            raise
+        except _WH_PROBE_TRANSIENT as exc:
+            last_exc = exc
+            if attempt >= len(_WH_PROBE_RETRY_DELAYS):
+                break
+            delay = _WH_PROBE_RETRY_DELAYS[attempt]
+            try:
+                detail = str(exc)[:80]
+            except Exception:
+                detail = ""          # 个别异常 str() 本身可能抛错（如 IncompleteRead）
+            ctx.note("访问 wallhaven API 异常（%s：%s），%d 秒后重试（%d/%d）"
+                     % (type(exc).__name__, detail, delay,
+                        attempt + 1, len(_WH_PROBE_RETRY_DELAYS)))
+            if ctx.wait(delay):
+                raise _FetchCancelled()
+    raise last_exc
 
 
 def wh_collect(cfg, ctx=None):
@@ -2271,7 +2435,7 @@ def wh_collect(cfg, ctx=None):
         return
 
     try:
-        first = wh_search(1, cfg, ctx)
+        first = wh_search_probe(cfg, ctx)
         # API 返回 200 但结构异常（无 data / meta 不是对象）时熔断，避免空转翻页
         if not isinstance(first, dict) or not isinstance(first.get("data"), list):
             trip("API 返回结构异常（缺少 data 列表），请检查接口或 API Key")
@@ -2296,7 +2460,7 @@ def wh_collect(cfg, ctx=None):
                 note("采集已停止")
                 return
             try:
-                first = wh_search(1, cfg, ctx)
+                first = wh_search_probe(cfg, ctx)
                 if not isinstance(first, dict) or not isinstance(first.get("data"), list):
                     trip("API 返回结构异常（缺少 data 列表），请检查接口或 API Key")
                     raise _FetchHalt()
@@ -2317,7 +2481,7 @@ def wh_collect(cfg, ctx=None):
             _fetch_fail("访问 wallhaven API 失败：HTTP %d" % exc.code, ctx)
         return
     except Exception as exc:
-        # 网络层异常（URLError/timeout）：首次探测即失败，直接报错结束
+        # 网络层异常：重试耗尽仍失败（或 429 等 HTTP 错误），报错结束
         _fetch_fail("访问 wallhaven API 失败：%s" % exc, ctx)
         return
     if cfg["end_page"]:
@@ -3748,6 +3912,15 @@ background:#fff;padding:26px 20px 14px 22px;margin:0;border-bottom:1px solid var
 code{background:#f1f3f5;padding:2px 6px;border-radius:5px;font-size:12.5px;
 word-break:break-all;overflow-wrap:anywhere}
 a{color:#185fa5;text-decoration:none;overflow-wrap:anywhere}
+.pushbox{margin-top:14px;border-top:1px solid var(--line);padding-top:12px}
+.pushbox>summary{cursor:pointer;font-size:13px;color:var(--fg);font-weight:500}
+.pushbox .pushbody{padding-top:10px}
+.pushbox .pushbulk{display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin-bottom:10px}
+.pushbox .pushbulk input{max-width:160px}
+.pushbox .pushrows{display:grid;grid-template-columns:repeat(auto-fill,minmax(260px,1fr));gap:8px 12px}
+.pushbox .pushrow{display:flex;align-items:center;gap:8px;min-width:0}
+.pushbox .pushrow span{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.pushbox .pushrow input{width:110px;flex:none}
 /* 16px 是关键：iOS/WebView 聚焦小于 16px 的输入框会自动放大页面 */
 input,select,textarea{border:1px solid #d5d9de;border-radius:6px;
 padding:7px 10px;font:inherit;font-size:16px;width:100%;min-width:0;
@@ -3791,13 +3964,13 @@ padding:5px 8px;border-radius:5px;box-shadow:0 3px 10px rgba(0,0,0,.18)}
 .autoapis>.apis{margin-top:8px}
 html.theme-dark .autoapis>summary{background:#161b22}
 .ca-bar{display:flex;align-items:center;gap:10px;flex-wrap:wrap;margin-bottom:10px}
-.apis>.ca-editor{margin-bottom:0}
+.apis>.ca-editor{margin:8px 0}
 .ca-editor{display:flex;flex-direction:column;gap:10px;padding:12px;margin-bottom:12px;
  border:1px solid var(--line);border-radius:9px;background:#fbfcfe}
 html.theme-dark .ca-editor{background:#161b22}
 .ca-editor #caName::placeholder,.ca-editor #caTags::placeholder{font-size:13px;font-weight:400}
 .ca-editor .ca-row{display:flex;gap:10px;flex-wrap:wrap}
-.ca-editor .ca-row .ca-field{flex:1 1 0;min-width:0}
+.ca-editor .ca-row .ca-field{flex:1 1 170px;min-width:0}
 .ca-editor .ca-folders{display:flex;flex-wrap:wrap;gap:8px 16px}
 .ca-editor .ca-folder{display:inline-flex;align-items:center;gap:6px;cursor:pointer}
 .ca-editor .ca-folder input{width:16px;height:16px;min-width:0;margin:0;padding:0}
@@ -3806,6 +3979,20 @@ html.theme-dark .ca-editor{background:#161b22}
 .ca-editor .btnrow button svg{width:15px;height:15px;flex:none;stroke:currentColor;fill:none;stroke-width:1.8;stroke-linecap:round;stroke-linejoin:round}
 #caCancel{background:#f0f2f5;border-color:#d0d5dd}
 html.theme-dark #caCancel{background:#30363d;border-color:#444c56}
+.api.ca-api{position:relative;padding-left:34px}
+.api.ca-api .ca-drag{position:absolute;left:6px;top:6px;width:22px;height:30px;padding:0;
+ border:0;background:transparent;color:var(--muted);cursor:grab;touch-action:none;
+ display:flex;align-items:center;justify-content:center;border-radius:5px}
+.api.ca-api .ca-drag svg{width:15px;height:15px;fill:currentColor;stroke:none}
+.api.ca-api .ca-drag:active{cursor:grabbing;background:rgba(74,99,216,.12)}
+/* 拖动动效：拖起悬浮 + 其余行平滑让位 */
+.apis.ca-anim{position:relative;user-select:none;-webkit-user-select:none}
+.apis.ca-anim .api.ca-api:not(.ca-lift){transition:transform .18s ease}
+.api.ca-api.ca-lift{position:relative;z-index:6;border-color:var(--brand);cursor:grabbing;
+ box-shadow:0 10px 26px rgba(15,23,42,.22)}
+html.theme-dark .api.ca-api.ca-lift{box-shadow:0 10px 26px rgba(0,0,0,.55)}
+.api.ca-api.ca-gap{border:1px dashed var(--brand);background:rgba(74,99,216,.07)}
+html.theme-dark .api.ca-api.ca-gap{background:rgba(74,99,216,.14)}
 .api.ca-api .acts{gap:8px}
 .api.ca-api .ca-mbar{display:flex;flex:none;align-items:center;gap:8px}
 .api.ca-api .ca-mtag{display:none}
@@ -3821,6 +4008,7 @@ html.theme-dark .api.ca-api .acts .ca-edit,html.theme-dark .api.ca-api .acts .ca
 html.theme-dark .api.ca-api .acts .ca-del{background:#2a1618;border-color:#ff8a80;color:#ff8a80}
 html.theme-dark .api.ca-api .acts .ca-del:hover{background:#3a1e1e;border-color:#ff8a80}
 #tasklist,#zlist{display:flex;flex-direction:column;gap:12px}
+#tasklist>#tformbox,#zlist>#zformbox{margin-top:0}
 .api{display:flex;flex-wrap:wrap;align-items:center;gap:6px 10px;
 padding:11px 13px;border:1px solid #ccd5e0;border-radius:9px;background:#fbfcfe;
 min-width:0;transition:border-color .15s,background .15s}
@@ -4226,6 +4414,8 @@ background:rgba(255,255,255,.30);border-top-color:rgba(0,0,0,.06)}
  .api .acts .at{display:none}
  /* 聚合接口按钮与单文件夹接口同款：32×32 纯图标按钮 */
  .api.ca-api .acts .ca-edit,.api.ca-api .acts .ca-del,.api.ca-api .acts a.pv,.api.ca-api .acts button.cp{width:32px;height:32px;min-height:32px;padding:0}
+ .api.ca-api{padding-left:30px}
+ .api.ca-api .ca-drag{top:8px;left:4px}
  .api.ca-api .acts{margin-left:auto}
  /* 手机端三行：名称/张数 → 标签/按钮 → 已聚合 */
  .api.ca-api .ca-mbar{flex:1 1 100%;justify-content:space-between;margin-left:0;min-width:0}
@@ -4523,6 +4713,8 @@ html.theme-dark #mfCfm.risk #mfNo{background:#30363d;border-color:#444c56}
 <input id="caName" type="text" maxlength="128" placeholder="例如：Dailyup"></div>
 <div class="ca-field"><label for="caTags">标签（选填）</label>
 <input id="caTags" type="text" maxlength="128" placeholder="例如：风景、人物"></div>
+<div class="ca-field"><label for="caPush">推送频率</label>
+<input id="caPush" type="text" maxlength="16" placeholder="00:00:00"></div>
 </div>
 <div class="kv">选择要聚合的文件夹（最少选择2个）</div>
 <div class="ca-folders" id="caFolders"></div>
@@ -4530,7 +4722,17 @@ html.theme-dark #mfCfm.risk #mfNo{background:#30363d;border-color:#444c56}
 <div id="caMsg" class="cfgmsg"></div>
 </div>
 $rows</div></details>
-<details class="autoapis"><summary><span class="autoapis-title">单文件夹接口(<b>$autocount</b>)</span><span class="kv">按图片文件夹自动生成</span></summary><div class="apis">$autoRows</div></details></div></div>
+<details class="autoapis"><summary><span class="autoapis-title">单文件夹接口(<b>$autocount</b>)</span><span class="kv">按图片文件夹自动生成</span></summary><div class="apis">
+<div class="ca-editor ae-editor" id="aeEditor" style="display:none">
+<div class="ca-row">
+<div class="ca-field"><label for="aeName">接口</label><input id="aeName" type="text" readonly></div>
+<div class="ca-field"><label for="aePush">推送频率</label><input id="aePush" type="text" maxlength="16" placeholder="00:00:00"></div>
+</div>
+<div class="kv">格式 时:分:秒，00:00:00 表示不限制；间隔内的请求回放上一张图。</div>
+<div class="btnrow"><button id="aeCancel"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 18 18 6M6 6l12 12"/></svg>取消</button><button class="primary" id="aeSave"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M19 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11l5 5v11a2 2 0 0 1-2 2z"/><polyline points="17 21 17 13 7 13 7 21"/><polyline points="7 3 7 8 15 8"/></svg>保存</button></div>
+<div id="aeMsg" class="cfgmsg"></div>
+</div>
+$autoRows</div></details></div></div>
 </section>
 
 <section class="panel" id="panel-set">
@@ -4757,6 +4959,7 @@ function directUrl(p){
    Gateway URL is tried first (same-origin, carries the App session); if it
    is rejected, fall back to the token-free LAN URL. */
 var pvEl=null,pvP='',pvStage=0,pvSeq=0,pvIdx=0,pvTotal=0,pvRot=0,pvRotAnchor=-1;
+var pvSwitchTimer=null,pvLabelCtl=null;var PV_SWITCH_MS=220;
 var PV_NOREMIND='ranpix_del_noremind';
 var PV_ICO_FS='<svg viewBox="0 0 24 24"><path d="M3.75 3.75v4.5m0-4.5h4.5m-4.5 0L9 9M3.75 20.25v-4.5m0 4.5h4.5m-4.5 0L9 15M20.25 3.75h-4.5m4.5 0v4.5m0-4.5L15 9m5.25 11.25h-4.5m4.5 0v-4.5m0 4.5L15 15"/></svg>',
  PV_ICO_FSEXIT='<svg viewBox="0 0 24 24"><path d="M9 9V4.5M9 9H4.5M9 9 3.75 3.75M9 15v4.5M9 15H4.5M9 15l-5.25 5.25M15 9h4.5M15 9V4.5M15 9l5.25-5.25M15 15h4.5M15 15v4.5m0-4.5 5.25 5.25"/></svg>',
@@ -5058,7 +5261,9 @@ function pvMoveDo(){
      else if(pvTotal>0)pvTotal=Math.max(0,pvTotal-1);
      if(pvRotAnchor>=0){pvIdx=pvRotAnchor;pvRotAnchor=-1;}
      else if(typeof j.new_index==='number')pvIdx=j.new_index;
-     pvRot=0;pvApplyRot();
+     /* 移动只是切到下一张：保留当前视觉旋转状态，与上一张/下一张切图行为一致。
+        只有「保存方向」成功后才复位 pvRot（那时图片已物理旋转写回）。 */
+     pvApplyRot();
      pvLoad();
      msg('已移动到 /'+j.to+'：'+j.moved);
    }).catch(function(e){btn.disabled=false;msg('请求失败：'+e,'warn')});
@@ -5137,13 +5342,16 @@ function pvLoad(){
   pvSeq++;
   var seq=pvSeq;
   /* 预览按下载时间由近到远顺序浏览；复制链接始终是不带参数的随机接口 */
-  var q='order=recent&i='+pvIdx+'&_='+Date.now()+'-'+seq;
+  var q='order=recent&i='+pvIdx;
   img.src=gwUrl(pvP)+'?'+q;
   var n=document.getElementById('pvIdx');
   if(n){var shown=pvTotal?(pvIdx%pvTotal)+1:pvIdx+1;n.textContent=shown+'/'+(pvTotal||'?');}
   /* 左下角图片标识：采集图显示 wallhaven ID，自传图显示文件名前 6 位 */
   var d=document.getElementById('pvId');if(d)d.textContent='';
-  fetch(BASE+'/_preview_label?cat='+encodeURIComponent(pvP)+'&i='+pvIdx+'&_='+Date.now()+'-'+seq)
+  if(pvLabelCtl)pvLabelCtl.abort();   /* 取消上一张未完成的标识请求，避免中间帧占用 */
+  pvLabelCtl=(typeof AbortController!=='undefined')?new AbortController():null;
+  var lopt=pvLabelCtl?{signal:pvLabelCtl.signal}:{};
+  fetch(BASE+'/_preview_label?cat='+encodeURIComponent(pvP)+'&i='+pvIdx+'&_='+Date.now()+'-'+seq,lopt)
    .then(function(r){return r.json()}).then(function(j){
      if(seq!==pvSeq)return;                       /* 快速切图时只接受最后一次 */
      var el=document.getElementById('pvId');
@@ -5155,12 +5363,17 @@ function pvLoad(){
 }
 function pvFail(){
   var img=document.getElementById('pvImg'),err=document.getElementById('pvErr');
-  if(pvStage===0){pvStage=1;img.src=directUrl(pvP)+'?order=recent&i='+pvIdx+'&_='+Date.now()+'-'+pvSeq;return;}
+  if(pvStage===0){pvStage=1;img.src=directUrl(pvP)+'?order=recent&i='+pvIdx;return;}
   img.style.display='none';err.style.display='block';
   err.textContent='图片加载失败。请在与 NAS 同一网络的浏览器中打开这个直连地址：'+directUrl(pvP);
 }
-function pvPrev(){pvIdx=Math.max(0,pvIdx-1);pvRotAnchor=-1;pvLoad();}
-function pvNext(){pvIdx++;pvRotAnchor=-1;pvLoad();}
+/* 切图节流：220ms 内多次翻页合并为最后一次加载，避免滑动中间帧请求 */
+function pvScheduleLoad(){
+  if(pvSwitchTimer){clearTimeout(pvSwitchTimer);pvSwitchTimer=null;}
+  pvSwitchTimer=setTimeout(function(){pvSwitchTimer=null;pvLoad();},PV_SWITCH_MS);
+}
+function pvPrev(){pvIdx=Math.max(0,pvIdx-1);pvRotAnchor=-1;pvScheduleLoad();}
+function pvNext(){pvIdx++;pvRotAnchor=-1;pvScheduleLoad();}
 /* 自定义确认框：支持「不再提醒」勾选，避免 WebView 原生 confirm 无法带选项 */
 function pvAsk(title,desc,showCheck,okText,onYes,danger){
   var box=document.getElementById('pvCfm');if(!box)return;
@@ -5484,8 +5697,170 @@ function pvMagic(){
     .then(function(j){ask((j.in_blacklist_with_file||0)+(j.backup_blacklist_hits||0)+(j.broken_images||0),j.deep_est||0)})
     .catch(function(){ask(0,0)});
 }
+/* 聚合接口拖动排序：抓起悬浮跟随手指，其余行 FLIP 平滑让位，松手回弹落位 */
+(function(){
+  var box=document.querySelector('#panel-api .autoapis .apis');
+  if(!box)return;
+  var dragging=null,gap=null,startY=0,moved=false,lastBefore,lastTop=0;
+  function rows(){return [].slice.call(box.querySelectorAll('.api.ca-api'));}
+  function clientY(e){return (e.touches&&e.touches.length?e.touches[0].clientY:(e.changedTouches&&e.changedTouches.length?e.changedTouches[0].clientY:e.clientY));}
+  function buzz(ms){try{if(navigator.vibrate)navigator.vibrate(ms);}catch(_e){}}
+  /* 占位槽换位时，让其余行做 FLIP 动画：先瞬移到旧位置，再平滑归位 */
+  function flipMove(){
+    var els=rows().filter(function(r){return r!==dragging;});
+    var old=[];
+    for(var i=0;i<els.length;i++)old.push(els[i].getBoundingClientRect().top);
+    if(lastBefore)box.insertBefore(gap,lastBefore);else box.appendChild(gap);
+    for(var i=0;i<els.length;i++){
+      var d=old[i]-els[i].getBoundingClientRect().top;
+      if(!d)continue;
+      els[i].style.transition='none';
+      els[i].style.transform='translateY('+d+'px)';
+      void els[i].offsetHeight;
+      els[i].style.transition='';
+      els[i].style.transform='';
+    }
+  }
+  function begin(e){
+    if(dragging)return;
+    if(e.type==='mousedown'&&e.button!==0)return;
+    var h=e.target;
+    while(h&&h!==box&&!(h.classList&&h.classList.contains('ca-drag')))h=h.parentNode;
+    if(!h||h===box)return;
+    var row=h.parentNode;
+    if(!row||!row.classList.contains('ca-api'))return;
+    e.preventDefault();
+    dragging=row;startY=clientY(e);moved=false;lastBefore=undefined;
+    var r=row.getBoundingClientRect(),br=box.getBoundingClientRect();
+    gap=document.createElement('div');
+    gap.className='api ca-api ca-gap';
+    gap.style.height=r.height+'px';
+    box.insertBefore(gap,row);
+    box.classList.add('ca-anim');
+    row.classList.add('ca-lift');
+    /* 拖起行改为绝对定位悬浮，脱离文档流，占位槽负责留出空隙 */
+    row.style.width=r.width+'px';
+    row.style.position='absolute';
+    row.style.left=(r.left-br.left)+'px';
+    row.style.top=(r.top-br.top)+'px';
+    lastTop=r.top;
+    buzz(10);
+  }
+  function move(e){
+    if(!dragging)return;
+    e.preventDefault();
+    var y=clientY(e);
+    if(Math.abs(y-startY)>4)moved=true;
+    dragging.style.transform='translateY('+(y-lastTop)+'px)';
+    var targets=rows().filter(function(r){return r!==dragging&&r!==gap;});
+    var before=null;
+    for(var i=0;i<targets.length;i++){
+      var b=targets[i].getBoundingClientRect();
+      if(y<b.top+b.height/2){before=targets[i];break;}
+    }
+    if(before!==lastBefore){
+      lastBefore=before;
+      if(moved){flipMove();buzz(6);}
+    }
+  }
+  function end(e){
+    if(!dragging)return;
+    if(e.cancelable)e.preventDefault();
+    var row=dragging;
+    dragging=null;
+    var vr=row.getBoundingClientRect();
+    row.style.transition='none';
+    row.classList.remove('ca-lift');
+    row.style.position='';row.style.left='';row.style.top='';row.style.width='';
+    row.style.transform='';
+    if(gap&&gap.parentNode)box.insertBefore(row,gap);
+    if(gap&&gap.parentNode)gap.parentNode.removeChild(gap);
+    gap=null;lastBefore=undefined;
+    /* 从松手时的视觉位置平滑落回最终槽位 */
+    var nr=row.getBoundingClientRect();
+    var d=vr.top-nr.top;
+    void row.offsetHeight;
+    if(Math.abs(d)>1){
+      row.style.transition='transform .2s ease, box-shadow .2s ease';
+      row.style.transform='translateY('+d+'px)';
+      void row.offsetHeight;
+      row.style.transform='';
+    }
+    box.classList.remove('ca-anim');
+    setTimeout(function(){row.style.transition='';row.style.transform='';},240);
+    if(!moved)return;
+    var order=rows().map(function(r){return r.getAttribute('data-ca')||''}).filter(Boolean);
+    if(!order.length)return;
+    fetch(BASE+'/_custom_apis/reorder',{method:'POST',
+      headers:{'Content-Type':'application/x-www-form-urlencoded'},
+      body:'name='+order.map(encodeURIComponent).join('&name=')})
+     .then(function(r){return r.json()}).then(function(j){
+       if(!j||!j.ok)msg('排序保存失败：'+((j&&j.error)||'未知错误'),'warn');
+     }).catch(function(err){msg('排序保存失败：'+err,'warn')});
+  }
+  box.addEventListener('touchstart',begin,{passive:false});
+  box.addEventListener('touchmove',move,{passive:false});
+  box.addEventListener('touchend',end,{passive:false});
+  box.addEventListener('touchcancel',end,{passive:false});
+  box.addEventListener('mousedown',begin);
+  document.addEventListener('mousemove',move);
+  document.addEventListener('mouseup',end);
+})();
+
+/* 单文件夹接口：就地编辑推送频率 */
+var AE_EDITOR_HOME=null,AE_EDITOR_HOME_NEXT=null,AE_OLD='';
+function aeEditorHome(){
+  var ed=document.getElementById('aeEditor');
+  if(!AE_EDITOR_HOME&&ed&&ed.parentNode){AE_EDITOR_HOME=ed.parentNode;AE_EDITOR_HOME_NEXT=ed.nextSibling;}
+}
+function aeEditorPlace(row){
+  var ed=document.getElementById('aeEditor');if(!ed)return;
+  aeEditorHome();
+  if(row&&row.parentNode)row.parentNode.insertBefore(ed,row.nextSibling);
+  else if(AE_EDITOR_HOME){
+    if(AE_EDITOR_HOME_NEXT&&AE_EDITOR_HOME_NEXT.parentNode===AE_EDITOR_HOME)
+      AE_EDITOR_HOME.insertBefore(ed,AE_EDITOR_HOME_NEXT);
+    else AE_EDITOR_HOME.appendChild(ed);
+  }
+}
+function aeMsg(t,c){var e=document.getElementById('aeMsg');if(e){e.textContent=t;e.className=t?'cfgmsg show '+(c||''):'cfgmsg';}}
+function aeOpenEdit(name,interval,row){
+  aeEditorPlace(row);
+  document.getElementById('aeName').value=name||'';
+  document.getElementById('aePush').value=interval||'00:00:00';
+  AE_OLD=name||'';
+  document.getElementById('aeEditor').style.display='flex';
+  aeMsg('','');
+}
+document.getElementById('aeCancel').onclick=function(){aeEditorPlace(null);document.getElementById('aeEditor').style.display='none';aeMsg('','')};
+document.getElementById('aeSave').onclick=function(){
+  var btn=this,name=AE_OLD,v=document.getElementById('aePush').value.trim();
+  btn.disabled=true;aeMsg('正在保存…','');
+  fetch(BASE+'/_push_intervals',{method:'POST',
+    headers:{'Content-Type':'application/x-www-form-urlencoded'},
+    body:'auto:'+encodeURIComponent(name)+'='+encodeURIComponent(v)})
+   .then(function(r){return r.json()}).then(function(j){
+     btn.disabled=false;
+     if(!j.ok){aeMsg('保存失败：'+(j.error||'未知错误'),'warn');return;}
+     location.reload();
+   }).catch(function(e){btn.disabled=false;aeMsg('请求失败：'+e,'warn')});
+};
 /* 自定义接口管理：新建/编辑/删除多个文件夹聚合接口 */
-var CA_CATS=[],CA_EDIT_OLD='';
+var CA_CATS=[],CA_EDIT_OLD='',CA_EDITOR_HOME=null,CA_EDITOR_HOME_NEXT=null;
+function caEditorHome(){
+  var ed=document.getElementById('caEditor');
+  if(!CA_EDITOR_HOME&&ed&&ed.parentNode){CA_EDITOR_HOME=ed.parentNode;CA_EDITOR_HOME_NEXT=ed.nextSibling;}
+}
+function caEditorPlace(row){
+  var ed=document.getElementById('caEditor');if(!ed)return;
+  caEditorHome();
+  if(row&&row.parentNode)row.parentNode.insertBefore(ed,row.nextSibling);
+  else if(CA_EDITOR_HOME){
+    if(CA_EDITOR_HOME_NEXT&&CA_EDITOR_HOME_NEXT.parentNode===CA_EDITOR_HOME)
+      CA_EDITOR_HOME.insertBefore(ed,CA_EDITOR_HOME_NEXT);
+    else CA_EDITOR_HOME.appendChild(ed);
+  }
+}
 function caMsg(t,c){var e=document.getElementById('caMsg');if(e){e.textContent=t;e.className=t?'cfgmsg show '+(c||''):'cfgmsg';}}
 function caLoadCats(cb){
   fetch(BASE+'/_custom_apis',{cache:'no-store'})
@@ -5494,8 +5869,9 @@ function caLoadCats(cb){
      CA_CATS=j.categories||[];cb();
    }).catch(function(e){caMsg('读取失败：'+e,'warn')});
 }
-function caOpenEdit(name,folders,tags){
+function caOpenEdit(name,folders,tags,row,push){
   caLoadCats(function(){
+    caEditorPlace(row);
     var box=document.getElementById('caFolders');
     box.innerHTML=(CA_CATS.length?CA_CATS.map(function(n){
       var on=(folders||[]).indexOf(n)>=0;
@@ -5503,14 +5879,15 @@ function caOpenEdit(name,folders,tags){
     }).join(''):'<span class="kv">图库里还没有文件夹</span>');
     document.getElementById('caName').value=name||'';
     document.getElementById('caTags').value=tags||'';
+    document.getElementById('caPush').value=push||'00:00:00';
     CA_EDIT_OLD=name||'';
     document.getElementById('caEditor').style.display='flex';
     caMsg('','');
     document.getElementById('caName').focus();
   });
 }
-document.getElementById('caNew').onclick=function(e){e.preventDefault();e.stopPropagation();var d=this.closest('details');if(d)d.open=true;caOpenEdit('',[]);};
-document.getElementById('caCancel').onclick=function(){document.getElementById('caEditor').style.display='none';caMsg('','')};
+document.getElementById('caNew').onclick=function(e){e.preventDefault();e.stopPropagation();var d=this.closest('details');if(d)d.open=true;caOpenEdit('',[],null,null,'00:00:00');};
+document.getElementById('caCancel').onclick=function(){caEditorPlace(null);document.getElementById('caEditor').style.display='none';caMsg('','')};
 document.getElementById('caSave').onclick=function(){
   var btn=this,name=document.getElementById('caName').value.trim();
   if(!name){caMsg('请填写接口名','warn');return;}
@@ -5520,6 +5897,7 @@ document.getElementById('caSave').onclick=function(){
   btn.disabled=true;caMsg('正在保存…','');
   var body='name='+encodeURIComponent(name)+'&old='+encodeURIComponent(CA_EDIT_OLD)
     +'&tags='+encodeURIComponent(document.getElementById('caTags').value.trim())
+    +'&push_interval='+encodeURIComponent(document.getElementById('caPush').value.trim())
     +picked.map(function(f){return '&folders='+encodeURIComponent(f)}).join('');
   fetch(BASE+'/_custom_apis/save',{method:'POST',
     headers:{'Content-Type':'application/x-www-form-urlencoded'},body:body})
@@ -5604,13 +5982,20 @@ document.addEventListener('click',function(e){
         if(b.tagName==='A'&&cls.indexOf(' pv ')>=0){e.preventDefault();pvShow(p,parseInt(b.getAttribute('data-n'),10)||0);return;}
         if(b.tagName==='BUTTON'&&cls.indexOf(' cp ')>=0){copyUrl(b);return;}
       }
+      if(b.tagName==='BUTTON'&&cls.indexOf(' ae-edit ')>=0){
+        var nm=b.getAttribute('data-ae')||'';
+        var row=b;while(row&&row!==document&&!(row.classList&&row.classList.contains('api')))row=row.parentNode;
+        aeOpenEdit(nm,b.getAttribute('data-iv')||'00:00:00',row);
+        return;
+      }
       if(b.tagName==='BUTTON'&&cls.indexOf(' ca-edit ')>=0){
         var nm=b.getAttribute('data-ca')||'';
+        var row=b;while(row&&row!==document&&!(row.classList&&row.classList.contains('api')&&row.classList.contains('ca-api')))row=row.parentNode;
         fetch(BASE+'/_custom_apis',{cache:'no-store'}).then(function(r){return r.json()})
          .then(function(j){
-           var f=[],t='';(j.apis||[]).some(function(a){if(a.name===nm){f=a.folders||[];t=a.tags||'';return true}return false});
-           caOpenEdit(nm,f,t);
-         }).catch(function(){caOpenEdit(nm,[])});
+           var f=[],t='',iv='00:00:00';(j.apis||[]).some(function(a){if(a.name===nm){f=a.folders||[];t=a.tags||'';iv=(j.intervals||{})['ca:'+nm]||'00:00:00';return true}return false});
+           caOpenEdit(nm,f,t,row,iv);
+         }).catch(function(){caOpenEdit(nm,[],null,row,'00:00:00')});
         return;
       }
       if(b.tagName==='BUTTON'&&cls.indexOf(' ca-del ')>=0){caDel(b.getAttribute('data-ca')||'');return;}
@@ -5857,7 +6242,17 @@ function resetForm(){
   fillForm(TDEF);
   editingId='';
 }
-var editingId='';
+var editingId='',tFormOpen=false,zFormOpen=false;
+function taskFormPlace(form,row){
+  if(!form)return;
+  if(!form._home){form._home=form.parentNode;form._homeNext=form.nextSibling;}
+  if(row&&row.parentNode)row.parentNode.insertBefore(form,row.nextSibling);
+  else if(form._home){
+    if(form._homeNext&&form._homeNext.parentNode===form._home)
+      form._home.insertBefore(form,form._homeNext);
+    else form._home.appendChild(form);
+  }
+}
 var TSTATUS={'idle':'就绪','running':'采集中','stopping':'正在停止…','done':'已完成',
   'error':'失败','cancelled':'已停止','empty':'无匹配图'};
 var DAYN={'1':'一','2':'二','3':'三','4':'四','5':'五','6':'六','7':'日'};
@@ -6012,14 +6407,23 @@ function overviewTaskStatus(){
   }
   text(f,false,'采集中');text(z,true,'压缩中');
 }
+/* 轮询退避：有任务运行时快刷，空闲时慢刷；后台暂停；失败指数退避 */
+var POLL_ACTIVE_MS=3000,POLL_IDLE_MS=20000,POLL_FAIL_BASE_MS=5000,POLL_FAIL_MAX=3;
+var _pollTimer=null,_pollFails=0;
+function schedulePoll(delay){
+  if(_pollTimer){clearTimeout(_pollTimer);_pollTimer=null;}
+  if(document.hidden)return;
+  _pollTimer=setTimeout(poll,delay);
+}
 function poll(){
+  if(_pollTimer){clearTimeout(_pollTimer);_pollTimer=null;}
   fetch(BASE+'/_tasks',{cache:'no-store'})
    .then(function(r){return r.json()}).then(function(j){
-     if(!j.ok)return;
+     if(!j.ok)throw new Error('tasks poll failed');
      applyKeyState(j.api_key_set);
      knownTasks={};for(var i=0;i<j.tasks.length;i++)knownTasks[j.tasks[i].id]=j.tasks[i];
-     renderTasks(j.tasks,j.now);
-     renderZipTasks(j.tasks,j.now);
+     if(!tFormOpen)renderTasks(j.tasks,j.now);
+     if(!zFormOpen)renderZipTasks(j.tasks,j.now);
      overviewTaskStatus();
      var running=null,zipRunning=null;
      for(var id in knownTasks){var tk=knownTasks[id];if(tk.running){
@@ -6047,13 +6451,17 @@ function poll(){
          if(zbox.textContent!==txt){zbox.textContent=txt;zbox.scrollTop=zbox.scrollHeight;}
        }
      }
-     setTimeout(poll,3000);
-   }).catch(function(){setTimeout(poll,5000)});
+     _pollFails=0;
+     schedulePoll((running||zipRunning)?POLL_ACTIVE_MS:POLL_IDLE_MS);
+   }).catch(function(){_pollFails=Math.min(_pollFails+1,POLL_FAIL_MAX);schedulePoll(POLL_FAIL_BASE_MS*Math.pow(2,_pollFails-1));});
 }
 document.getElementById('tasklist').addEventListener('click',function(e){
   var b=e.target.closest('button[data-act]');if(!b)return;
   var act=b.getAttribute('data-act'),id=b.getAttribute('data-id'),t=knownTasks[id];
   if(act==='edit'&&t){
+    var form=document.getElementById('tformbox');
+    taskFormPlace(form,b.closest('.api'));
+    form.open=true;tFormOpen=true;
     editingId=id;
     document.getElementById('t_name').value=t.name;
     document.getElementById('t_time').value=t.time;
@@ -6080,8 +6488,8 @@ document.getElementById('tasklist').addEventListener('click',function(e){
     tpost('/_tasks/stop',{id:id},function(j){if(j.ok)poll();else tmsg(j.error||'停止失败','warn');});
   }
 });
-document.getElementById('tnew').onclick=function(){resetForm();document.getElementById('tformbox').open=true;clearMsg();document.getElementById('t_name').scrollIntoView({block:'center'});};
-document.getElementById('tcancel').onclick=function(){resetForm();document.getElementById('tformbox').open=false;clearMsg();};
+document.getElementById('tnew').onclick=function(){var f=document.getElementById('tformbox');taskFormPlace(f,null);resetForm();f.open=true;tFormOpen=true;clearMsg();document.getElementById('t_name').scrollIntoView({block:'center'});};
+document.getElementById('tcancel').onclick=function(){var f=document.getElementById('tformbox');taskFormPlace(f,null);resetForm();f.open=false;tFormOpen=false;clearMsg();poll();};
 document.getElementById('tsave').onclick=function(){
   var btn=this;btn.disabled=true;clearMsg();
   var body=tcfgFromForm();
@@ -6093,7 +6501,7 @@ document.getElementById('tsave').onclick=function(){
   tpost('/_tasks/save',body,function(j){
     btn.disabled=false;
     if(!j.ok){tmsg('保存失败：'+(j.error||'未知错误'),'warn');return;}
-    tmsg('任务已保存','ok');resetForm();document.getElementById('tformbox').open=false;poll();
+    tmsg('任务已保存','ok');var f=document.getElementById('tformbox');taskFormPlace(f,null);resetForm();f.open=false;tFormOpen=false;poll();
   });
 };
 function zmsg(text,kind){
@@ -6105,6 +6513,9 @@ document.getElementById('zlist').addEventListener('click',function(e){
   var b=e.target.closest('button[data-act]');if(!b)return;
   var act=b.getAttribute('data-act'),id=b.getAttribute('data-id'),t=knownTasks[id];
   if(act==='edit'&&t){
+    var form=document.getElementById('zformbox');
+    taskFormPlace(form,b.closest('.api'));
+    form.open=true;zFormOpen=true;
     zEditingId=id;
     document.getElementById('z_name').value=t.name;
     document.getElementById('z_time').value=t.time;
@@ -6131,8 +6542,8 @@ document.getElementById('zlist').addEventListener('click',function(e){
     tpost('/_tasks/stop',{id:id},function(j){if(j.ok)poll();else zmsg(j.error||'停止失败','warn');});
   }
 });
-document.getElementById('znew').onclick=function(){zResetForm();document.getElementById('zformbox').open=true;zclearMsg();document.getElementById('z_name').scrollIntoView({block:'center'});};
-document.getElementById('zcancel').onclick=function(){zResetForm();document.getElementById('zformbox').open=false;zclearMsg();};
+document.getElementById('znew').onclick=function(){var f=document.getElementById('zformbox');taskFormPlace(f,null);zResetForm();f.open=true;zFormOpen=true;zclearMsg();document.getElementById('z_name').scrollIntoView({block:'center'});};
+document.getElementById('zcancel').onclick=function(){var f=document.getElementById('zformbox');taskFormPlace(f,null);zResetForm();f.open=false;zFormOpen=false;zclearMsg();poll();};
 document.getElementById('zsave').onclick=function(){
   var btn=this;btn.disabled=true;zclearMsg();
   var body=zCfgFromForm();
@@ -6144,9 +6555,13 @@ document.getElementById('zsave').onclick=function(){
   tpost('/_tasks/save',body,function(j){
     btn.disabled=false;
     if(!j.ok){zmsg('保存失败：'+(j.error||'未知错误'),'warn');return;}
-    zmsg('任务已保存','ok');zResetForm();document.getElementById('zformbox').open=false;poll();
+    zmsg('任务已保存','ok');var f=document.getElementById('zformbox');taskFormPlace(f,null);zResetForm();f.open=false;zFormOpen=false;poll();
   });
 };
+document.addEventListener('visibilitychange',function(){
+  if(document.hidden){if(_pollTimer){clearTimeout(_pollTimer);_pollTimer=null;}}
+  else{poll();}
+});
 poll();
 /* 全局悬浮魔术师：独立于预览确认框，所有面板可用；接口 category 留空=只统计全局 */
 (function(){
@@ -6214,6 +6629,7 @@ poll();
 
 def index_page(host_header, cfg, base=""):
     cats = categories()
+    auto_push = load_push_intervals()
     st = root_status(cfg)
     rows = []
     for name in sorted([n for n in cats if n]):
@@ -6226,7 +6642,11 @@ def index_page(host_header, cfg, base=""):
                     % html.escape(err))
         else:
             encoded = quote(name)
-            acts = ('<a class="pv" href="%s/%s" data-p="%s" data-n="%d" target="_blank" title="预览"><svg class="ai" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2.036 12.322a1.012 1.012 0 0 1 0-.639C3.423 7.51 7.36 4.5 12 4.5c4.638 0 8.573 3.007 9.963 7.178.07.207.07.431 0 .639C20.577 16.49 16.64 19.5 12 19.5c-4.638 0-8.573-3.007-9.963-7.178Z"/><path d="M15 12a3 3 0 1 1-6 0 3 3 0 0 1 6 0Z"/></svg><span class="at">预览</span></a>'
+            ae_btn = ('<button class="ae-edit" data-ae="%s" data-iv="%s" title="编辑推送频率">'
+                     '<svg class="ai" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 20h9"/><path d="M16.5 3.5a2.121 2.121 0 0 1 3 3L7 19l-4 1 1-4L16.5 3.5z"/></svg><span class="at">编辑</span></button>'
+                     % (html.escape(name),
+                        html.escape(auto_push.get("auto:" + name.casefold(), "00:00:00"))))
+            acts = ae_btn + ('<a class="pv" href="%s/%s" data-p="%s" data-n="%d" target="_blank" title="预览"><svg class="ai" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2.036 12.322a1.012 1.012 0 0 1 0-.639C3.423 7.51 7.36 4.5 12 4.5c4.638 0 8.573 3.007 9.963 7.178.07.207.07.431 0 .639C20.577 16.49 16.64 19.5 12 19.5c-4.638 0-8.573-3.007-9.963-7.178Z"/><path d="M15 12a3 3 0 1 1-6 0 3 3 0 0 1 6 0Z"/></svg><span class="at">预览</span></a>'
                     '<button class="cp" data-p="%s" data-seq="1" title="顺序图 API"><svg class="ai" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M10 12h11"/><path d="M10 18h11"/><path d="M10 6h11"/><path d="M4 10h2"/><path d="M4 6h1v4"/><path d="M6 18H4c0-1 2-2 2-3s-1-1.5-2-1"/></svg><span class="at">顺序图 API</span><svg class="ac" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m4.5 12.75 6 6 9-13.5"/></svg></button>'
                     '<button class="cp" data-p="%s" title="随机图 API"><svg class="ai" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m18 14 4 4-4 4"/><path d="m18 2 4 4-4 4"/><path d="M2 18h1.973a4 4 0 0 0 3.3-1.7l5.454-8.6a4 4 0 0 1 3.3-1.7H22"/><path d="M2 6h1.972a4 4 0 0 1 3.6 2.2"/><path d="M22 18h-6.041a4 4 0 0 1-3.3-1.8l-.359-.45"/></svg><span class="at">随机图 API</span><svg class="ac" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m4.5 12.75 6 6 9-13.5"/></svg></button>'
                     % (html.escape(base), html.escape(encoded),
@@ -6240,7 +6660,7 @@ def index_page(host_header, cfg, base=""):
         )
     custom_rows = []
     custom_tags = load_custom_api_tags()
-    for name in sorted(load_custom_apis()):
+    for name in load_custom_apis():
         pool, folders = custom_api_pool(name, cats)
         encoded = quote(name)
         tag_text = (custom_tags.get(name) or "").strip()
@@ -6254,15 +6674,21 @@ def index_page(host_header, cfg, base=""):
                 '<button class="cp" data-p="%s" title="随机图 API"><svg class="ai" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m18 14 4 4-4 4"/><path d="m18 2 4 4-4 4"/><path d="M2 18h1.973a4 4 0 0 0 3.3-1.7l5.454-8.6a4 4 0 0 1 3.3-1.7H22"/><path d="M2 6h1.972a4 4 0 0 1 3.6 2.2"/><path d="M22 18h-6.041a4 4 0 0 1-3.3-1.8l-.359-.45"/></svg><span class="at">随机图 API</span><svg class="ac" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m4.5 12.75 6 6 9-13.5"/></svg></button>'
                 % (html.escape(base), html.escape(encoded), html.escape(encoded),
                    len(pool or []), html.escape(encoded), html.escape(encoded)))
+        drag = ('<button class="ca-drag" type="button" data-ca="%s" title="拖动排序" aria-label="拖动排序">'
+                '<svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="9" cy="6" r="1.5"/>'
+                '<circle cx="15" cy="6" r="1.5"/><circle cx="9" cy="12" r="1.5"/>'
+                '<circle cx="15" cy="12" r="1.5"/><circle cx="9" cy="18" r="1.5"/>'
+                '<circle cx="15" cy="18" r="1.5"/></svg></button>' % html.escape(name))
         custom_rows.append(
-            '<div class="api ca-api"><div class="name"><code>%s</code></div>'
-            '<div class="num">%d 张</div>'
-            '<div class="ca-mbar"><span class="ca-tag ca-mtag">%s</span><div class="acts">%s</div></div>'
-            '<div class="note kv"><span class="ca-tag ca-dtag">%s</span><span class="ca-dsep"> · </span>已聚合：%s</div></div>'
-            % (html.escape(name), len(pool or []),
-               html.escape(tag_text or "聚合文件夹"), acts,
-               html.escape(tag_text or "聚合文件夹"),
-               html.escape("、".join(folders or [])) or "(无有效文件夹)"))
+            ('<div class="api ca-api" data-ca="%s">' % html.escape(name)) + drag
+            + ('<div class="name"><code>%s</code></div>'
+               '<div class="num">%d 张</div>'
+               '<div class="ca-mbar"><span class="ca-tag ca-mtag">%s</span><div class="acts">%s</div></div>'
+               '<div class="note kv"><span class="ca-tag ca-dtag">%s</span><span class="ca-dsep"> · </span>已聚合：%s</div></div>'
+               % (html.escape(name), len(pool or []),
+                  html.escape(tag_text or "聚合文件夹"), acts,
+                  html.escape(tag_text or "聚合文件夹"),
+                  html.escape("、".join(folders or [])) or "(无有效文件夹)")))
     if "" in cats:
         rows.append('<div class="api"><div class="name"><code>根目录散图</code></div>'
                     '<div class="num">%d 张</div>'
@@ -6285,6 +6711,22 @@ def index_page(host_header, cfg, base=""):
     # The API key is global and never echoed into the task form.
     tdef = json.dumps(FETCH_DEFAULTS, ensure_ascii=False)
     cdef = json.dumps(COMPRESS_DEFAULTS, ensure_ascii=False)
+    push_conf = load_push_intervals()
+    push_rows = []
+    for _n in sorted(n for n in cats if n):
+        _key = "auto:" + _n.casefold()
+        push_rows.append('<div class="pushrow"><span title="%s">%s</span>'
+                         '<input type="text" data-push="%s" value="%s" placeholder="00:00:00"></div>'
+                         % (html.escape(_n), html.escape(_n), html.escape(_key),
+                            html.escape(push_conf.get(_key, "00:00:00"))))
+    for _n in load_custom_apis():
+        _key = "ca:" + _n.casefold()
+        push_rows.append('<div class="pushrow"><span title="%s">%s</span>'
+                         '<input type="text" data-push="%s" value="%s" placeholder="00:00:00"></div>'
+                         % (html.escape(_n), html.escape(_n), html.escape(_key),
+                            html.escape(push_conf.get(_key, "00:00:00"))))
+    if not push_rows:
+        push_rows = ['<div class="kv">暂无接口</div>']
     return PAGE.substitute(
         title=APP_TITLE, version=VERSION, port=cfg["port"], tdef=tdef, cdef=cdef,
         theme=cfg["theme"],
@@ -6309,6 +6751,7 @@ def index_page(host_header, cfg, base=""):
         cleanupuploads="true" if cfg.get("cleanup_uploads") else "false",
         deepchecked=" checked" if cfg.get("deep_scan") else "",
         deepenabled="true" if cfg.get("deep_scan") else "false",
+        pushRows="\n".join(push_rows),
     ).encode("utf-8")
 
 
@@ -6350,16 +6793,26 @@ class Handler(BaseHTTPRequestHandler):
     def send_image(self, path):
         ext = os.path.splitext(path)[1].lower()
         try:
-            size = os.path.getsize(path)
+            st = os.stat(path)
+            size = st.st_size
             fh = open(path, "rb")
         except OSError:
             return self.send_text("Image not readable.", 500)
+        # ETag 随内容变化（mtime+size）；旋转/重采/删除都改 mtime，天然失效
+        etag = '"%x-%x"' % (int(st.st_mtime * 1000), size)
+        inm = self.headers.get("If-None-Match", "")
+        if inm and etag in [x.strip() for x in inm.split(",")]:
+            fh.close()
+            self.send_response(304)
+            self.send_header("ETag", etag)
+            self.send_header("Cache-Control", "no-cache")
+            self.end_headers()
+            return
         self.send_response(200)
         self.send_header("Content-Type", MIME.get(ext, "application/octet-stream"))
         self.send_header("Content-Length", str(size))
-        self.send_header("Cache-Control", "no-store, no-cache, must-revalidate, max-age=0")
-        self.send_header("Pragma", "no-cache")
-        self.send_header("Expires", "0")
+        self.send_header("ETag", etag)
+        self.send_header("Cache-Control", "no-cache")
         self.end_headers()
         with fh:
             if self.command != "HEAD":
@@ -6367,6 +6820,54 @@ class Handler(BaseHTTPRequestHandler):
                     shutil.copyfileobj(fh, self.wfile, 262144)
                 except (BrokenPipeError, ConnectionResetError):
                     pass
+
+    def send_rate_limited(self, retry):
+        body = ("请求过于频繁，请 %d 秒后重试。" % retry).encode("utf-8")
+        self.send_response(429)
+        self.send_header("Content-Type", "text/plain; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Retry-After", str(retry))
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        if self.command != "HEAD":
+            self.wfile.write(body)
+
+    def push_client_key(self, query, order):
+        """顺序图按 token 区分客户端；随机图按 X-Forwarded-For 首段或直连 IP。"""
+        if order == "seq":
+            tok = query.get("t", [""])[0]
+            if SAFE_SEQ_TOKEN.match(tok or ""):
+                return "t:" + tok
+            return "t:" + SEQ_DEFAULT
+        fwd = self.headers.get("X-Forwarded-For", "")
+        if fwd:
+            ip = fwd.split(",")[0].strip()
+            if ip:
+                return "ip:" + ip
+        return "ip:" + (self.client_address[0] if self.client_address else "?")
+
+    def push_check(self, api_name, is_custom, client):
+        """间隔内命中则返回上次那张图路径；未配置/已过期返回 None。"""
+        sec = push_interval_for(api_name, is_custom)
+        if not sec:
+            return None
+        key = (client, ("ca:" if is_custom else "auto:") + api_name.casefold())
+        now = time.time()
+        with _push_lock:
+            push_cleanup_state(now)
+            prev = _push_state.get(key)
+            if prev and now - prev[0] < sec:
+                if prev[1] and os.path.isfile(prev[1]):
+                    return prev[1]
+        return None
+
+    def push_record(self, api_name, is_custom, client, path):
+        sec = push_interval_for(api_name, is_custom)
+        if not sec:
+            return
+        key = (client, ("ca:" if is_custom else "auto:") + api_name.casefold())
+        with _push_lock:
+            _push_state[key] = (time.time(), path)
 
     def brand_icon(self):
         here = os.path.dirname(os.path.abspath(__file__))
@@ -6419,7 +6920,7 @@ class Handler(BaseHTTPRequestHandler):
         if port != old_port:
             s = socket.socket()
             try:
-                s.bind(("0.0.0.0", port))
+                s.bind((bind_host(), port))
             except OSError:
                 return self.send_json({"ok": False,
                                        "error": "端口 %d 已被占用，请换一个" % port}, 409)
@@ -6519,6 +7020,12 @@ class Handler(BaseHTTPRequestHandler):
             return (form.get(key) or [""])[0].strip()
         name = first("name")
         old = first("old")
+        push_sec = None
+        if "push_interval" in form:
+            push_sec = parse_push_interval(first("push_interval"))
+            if push_sec is None:
+                return self.send_json(
+                    {"ok": False, "error": "推送频率格式须为 时:分:秒（如 00:00:30）"}, 400)
         ok, err = custom_api_name_valid(name, old)
         if not ok:
             return self.send_json({"ok": False, "error": err}, 400)
@@ -6537,11 +7044,17 @@ class Handler(BaseHTTPRequestHandler):
         if len(folders) < 2:
             return self.send_json({"ok": False, "error": "请至少选择两个文件夹"}, 400)
         customs = load_custom_apis()
+        keys = list(customs)
         if old and old != name:
-            for key in list(customs):
+            for key in keys[:]:
                 if key == old or key.casefold() == old.casefold():
-                    del customs[key]
+                    keys[keys.index(key)] = name   # 改名保持原位置
+                    customs.pop(key, None)
+                    break
+        if name not in keys:
+            keys.append(name)                      # 新建追加到末尾
         customs[name] = folders
+        customs = {k: customs[k] for k in keys if k in customs}
         try:
             save_custom_apis(customs)
         except OSError as exc:
@@ -6567,6 +7080,19 @@ class Handler(BaseHTTPRequestHandler):
             save_custom_api_tags(tags)
         except OSError as exc:
             return self.send_json({"ok": False, "error": "标签写入失败：%s" % exc}, 500)
+        try:
+            ints = load_push_intervals()
+            if old and old != name:
+                oldkey = "ca:" + old.casefold()
+                if oldkey in ints:
+                    ints["ca:" + name.casefold()] = ints.pop(oldkey)
+            if push_sec is not None:
+                ints["ca:" + name.casefold()] = format_push_interval(push_sec)
+            save_push_intervals(ints)
+            with _push_lock:
+                _push_state.clear()
+        except OSError:
+            pass
         log("custom api saved: %s -> %s" % (name, ", ".join(folders)))
         return self.send_json({"ok": True, "name": name, "folders": folders,
                                "count": len(custom_api_pool(name, cats)[0] or [])})
@@ -6594,8 +7120,32 @@ class Handler(BaseHTTPRequestHandler):
             save_custom_api_tags(tags)
         except OSError:
             pass
+        try:
+            ints = load_push_intervals()
+            dkey = "ca:" + hit.casefold()
+            if dkey in ints:
+                del ints[dkey]
+                save_push_intervals(ints)
+        except OSError:
+            pass
         log("custom api deleted: %s" % hit)
         return self.send_json({"ok": True})
+
+    def handle_custom_api_reorder(self, form):
+        """按提交顺序重排聚合接口；顺序即 custom_apis.json 的键顺序。"""
+        names = [n.strip() for n in (form.get("name") or []) if n.strip()]
+        customs = load_custom_apis()
+        if (len(names) != len(customs) or len(set(names)) != len(names)
+                or set(names) != set(customs)):
+            return self.send_json(
+                {"ok": False, "error": "顺序列表与现有接口不一致，请刷新后重试"}, 400)
+        ordered = {n: customs[n] for n in names}
+        try:
+            save_custom_apis(ordered)
+        except OSError as exc:
+            return self.send_json({"ok": False, "error": "排序保存失败：%s" % exc}, 500)
+        log("custom api reordered: %s" % ", ".join(names))
+        return self.send_json({"ok": True, "order": names})
 
     def handle_api_key(self, form):
         """Global API Key. Blank means Wallhaven SFW-only (table rule)."""
@@ -6615,6 +7165,29 @@ class Handler(BaseHTTPRequestHandler):
             "message": ("API Key 已保存，含 Sketchy / NSFW 的筛选会生效" if key
                         else "已清空 API Key，所有任务强制仅下载 SFW"),
         })
+
+    def handle_push_intervals(self, form):
+        """保存每个接口的推送频率；未出现的键保持原值。"""
+        current = load_push_intervals()
+        for key, vals in form.items():
+            if not (key.startswith("auto:") or key.startswith("ca:")):
+                continue
+            prefix, _, api_name = key.partition(":")
+            key = prefix + ":" + api_name.casefold()  # 与运行期查表口径一致
+            raw = (vals or [""])[0].strip()
+            sec = parse_push_interval(raw)
+            if sec is None:
+                return self.send_json(
+                    {"ok": False, "error": "推送频率格式须为 时:分:秒（如 00:00:30）"}, 400)
+            current[key] = format_push_interval(sec)
+        try:
+            save_push_intervals(current)
+        except OSError as exc:
+            return self.send_json({"ok": False, "error": "配置写入失败：%s" % exc}, 500)
+        with _push_lock:
+            _push_state.clear()
+        log("push intervals saved: %d entries" % len(current))
+        return self.send_json({"ok": True, "count": len(current)})
 
     def handle_tasks_save(self, form):
         tid = self._form_val(form, "id")
@@ -6839,7 +7412,7 @@ class Handler(BaseHTTPRequestHandler):
         if cfg["port"] != BOUND_PORT:
             s = socket.socket()
             try:
-                s.bind(("0.0.0.0", cfg["port"]))
+                s.bind((bind_host(), cfg["port"]))
             except OSError:
                 return self.send_json({"ok": False,
                                        "error": "端口 %d 已被占用" % cfg["port"]}, 409)
@@ -6880,13 +7453,14 @@ class Handler(BaseHTTPRequestHandler):
             cats = categories()
             out = []
             tag_map = load_custom_api_tags()
-            for name in sorted(load_custom_apis()):
+            for name in load_custom_apis():
                 pool, folders = custom_api_pool(name, cats)
                 out.append({"name": name, "folders": folders or [],
                             "tags": tag_map.get(name, ""),
                             "count": len(pool or [])})
             return self.send_json({"ok": True, "apis": out,
-                                   "categories": sorted(n for n in cats if n)})
+                                   "categories": sorted(n for n in cats if n),
+                                   "intervals": load_push_intervals()})
         if path == "/_consistency":
             return self.send_json(consistency_check())
         if path == "/_deep_scan/status":
@@ -6945,6 +7519,15 @@ class Handler(BaseHTTPRequestHandler):
                 tok = query.get("t", [""])[0]
                 if not SAFE_SEQ_TOKEN.match(tok or ""):
                     tok = SEQ_DEFAULT
+                _pk = self.push_client_key(query, "seq")
+                _rc = self.client_address[0] if self.client_address else "?"
+                _ok, _retry = rate_allow(_rc)
+                if not _ok:
+                    return self.send_rate_limited(_retry)
+                _hit = self.push_check(name, True, _pk)
+                if _hit is not None:
+                    rate_refund(_rc)
+                    return self.send_image(_hit)
                 with _seq_lock:
                     cursors = load_seq_cursors()
                     meta = load_seq_meta()
@@ -6965,6 +7548,7 @@ class Handler(BaseHTTPRequestHandler):
                     client[key] = idx + 1
                     cursors[tok] = client
                     save_seq_cursors(cursors)
+                self.push_record(name, True, _pk, ordered[idx])
                 return self.send_image(ordered[idx])
             if order == "recent":
                 try:
@@ -6972,7 +7556,18 @@ class Handler(BaseHTTPRequestHandler):
                 except (ValueError, IndexError):
                     idx = 0
                 return self.send_image(ordered[idx % len(ordered)])
-            return self.send_image(random.choice(pool))
+            _pk = self.push_client_key(query, "random")
+            _rc = self.client_address[0] if self.client_address else "?"
+            _ok, _retry = rate_allow(_rc)
+            if not _ok:
+                return self.send_rate_limited(_retry)
+            _hit = self.push_check(name, True, _pk)
+            if _hit is not None:
+                rate_refund(_rc)
+                return self.send_image(_hit)
+            _chosen = random.choice(pool)
+            self.push_record(name, True, _pk, _chosen)
+            return self.send_image(_chosen)
         if not cats[canonical]:
             err = _scan_errors.get(canonical)
             if err:
@@ -7000,6 +7595,15 @@ class Handler(BaseHTTPRequestHandler):
                 tok = query.get("t", [""])[0]
                 if not SAFE_SEQ_TOKEN.match(tok or ""):
                     tok = SEQ_DEFAULT
+                _pk = self.push_client_key(query, "seq")
+                _rc = self.client_address[0] if self.client_address else "?"
+                _ok, _retry = rate_allow(_rc)
+                if not _ok:
+                    return self.send_rate_limited(_retry)
+                _hit = self.push_check(canonical, False, _pk)
+                if _hit is not None:
+                    rate_refund(_rc)
+                    return self.send_image(_hit)
                 with _seq_lock:
                     cursors = load_seq_cursors()
                     meta = load_seq_meta()
@@ -7022,13 +7626,25 @@ class Handler(BaseHTTPRequestHandler):
                     client[key] = idx + 1
                     cursors[tok] = client
                     save_seq_cursors(cursors)
+                self.push_record(canonical, False, _pk, ordered[idx])
                 return self.send_image(ordered[idx])
             try:
                 idx = int(query.get("i", ["0"])[0])
             except (ValueError, IndexError):
                 idx = 0
             return self.send_image(ordered[idx % len(ordered)])
-        return self.send_image(random.choice(cats[canonical]))
+        _pk = self.push_client_key(query, "random")
+        _rc = self.client_address[0] if self.client_address else "?"
+        _ok, _retry = rate_allow(_rc)
+        if not _ok:
+            return self.send_rate_limited(_retry)
+        _hit = self.push_check(canonical, False, _pk)
+        if _hit is not None:
+            rate_refund(_rc)
+            return self.send_image(_hit)
+        _chosen = random.choice(cats[canonical])
+        self.push_record(canonical, False, _pk, _chosen)
+        return self.send_image(_chosen)
 
     def do_GET(self):
         try:
@@ -7074,6 +7690,10 @@ class Handler(BaseHTTPRequestHandler):
                 return self.handle_custom_api_save(form)
             if path == "/_custom_apis/delete":
                 return self.handle_custom_api_delete(form)
+            if path == "/_custom_apis/reorder":
+                return self.handle_custom_api_reorder(form)
+            if path == "/_push_intervals":
+                return self.handle_push_intervals(form)
             if path == "/_tasks/save":
                 return self.handle_tasks_save(form)
             if path == "/_tasks/delete":
@@ -7132,6 +7752,27 @@ def start_gateway():
         return None
 
 
+def bind_host():
+    """商店合规：不监听 0.0.0.0。优先 RANPIX_BIND_HOST，其次本机 LAN IP，最后回环。
+    仅用于对外 TCP 端口；飞牛统一网关走 Unix Socket，不在此列。"""
+    explicit = os.environ.get("RANPIX_BIND_HOST", "").strip()
+    if explicit and explicit not in ("0.0.0.0", "*"):
+        return explicit
+    ip = "127.0.0.1"
+    try:
+        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        try:
+            s.connect(("8.8.8.8", 80))
+            candidate = s.getsockname()[0]
+            if candidate and candidate != "0.0.0.0" and not candidate.startswith("127."):
+                ip = candidate
+        finally:
+            s.close()
+    except OSError:
+        pass
+    return ip
+
+
 def main():
     global BOUND_PORT
     cfg = load_config()
@@ -7140,7 +7781,7 @@ def main():
     log("starting RanPix v%s port=%s root=%s readable=%s py=%s"
         % (VERSION, cfg["port"], cfg["image_root"], st["readable"], sys.version.split()[0]))
     start_tasks()
-    tcp = ThreadingHTTPServer(("0.0.0.0", cfg["port"]), Handler)
+    tcp = ThreadingHTTPServer((bind_host(), cfg["port"]), Handler)
     tcp.daemon_threads = True
     unix = start_gateway()
     if unix:
