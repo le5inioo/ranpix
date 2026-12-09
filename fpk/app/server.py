@@ -42,7 +42,7 @@ from urllib.parse import parse_qs, quote, unquote, urlencode, urlparse
 
 APPNAME = "ranpix"
 APP_TITLE = "RanPix"
-VERSION = "2.4.1"
+VERSION = "2.4.2"
 DEFAULT_PORT = 18580
 GATEWAY_PREFIX = "/app/ranpix"
 SOCKET_NAME = "ranpix.sock"
@@ -95,6 +95,33 @@ def valid_ttl(value):
     return n if 1 <= n <= 3600 else 0
 
 
+def _storage_roots():
+    """飞牛 NAS 存储卷 + 应用已授权的数据目录；无则为空（表示非 NAS 环境）。"""
+    roots = []
+    for key in ("TRIM_DATA_ACCESSIBLE_PATHS", "TRIM_DATA_SHARE_PATHS"):
+        for c in os.environ.get(key, "").split(os.pathsep):
+            if c and os.path.isabs(c):
+                roots.append(os.path.normpath(c))
+    try:
+        for n in os.listdir("/"):
+            if re.fullmatch(r"vol\d+", n) or re.fullmatch(r"volume\d+", n):
+                roots.append(os.path.normpath("/" + n))
+    except OSError:
+        pass
+    return roots
+
+
+def is_nas_storage(path):
+    path = os.path.normpath(path or "")
+    if not os.path.isabs(path):
+        return False
+    for r in _storage_roots():
+        prefix = r.rstrip("/\\") + os.sep
+        if path == r or path.startswith(prefix):
+            return True
+    return False
+
+
 def valid_root(value):
     """Return (normalised_path, error). Empty value means the default share."""
     raw = (value or "").strip()
@@ -105,6 +132,9 @@ def valid_root(value):
         return "", "图片根目录必须是绝对路径"
     if path in FORBIDDEN_ROOTS or path.startswith("/etc/") or path.startswith("/proc/"):
         return "", "出于安全考虑，不允许把系统目录作为图片根目录"
+    # NAS 上只允许存储卷/授权目录，杜绝把 /tmp 等系统目录设为图库被枚举成 API
+    if _storage_roots() and not is_nas_storage(path):
+        return "", "图片根目录必须位于 NAS 存储卷（/vol1 等）或应用已授权的数据目录内"
     if not os.path.isdir(path):
         return "", "目录不存在：%s" % path
     try:
@@ -1130,9 +1160,15 @@ def delete_preview_image(category, index):
         up_synced, up_failed, up_cat, up_backup = \
             purge_hash_everywhere(digest, canonical, skip=target)
     _cache["ts"] = 0.0                  # refresh gallery scan immediately
+    # 列表已前移：原 idx 处现在就是下一张（末尾则回绕到第一张）。
+    # 前端据此精确定位，避免只减 total、保持旧 pvIdx 造成取模基准错位。
+    new_ordered, _new_canonical = preview_ordered(category)
+    new_total = len(new_ordered)
+    new_index = (idx % new_total) if new_total else 0
     log("deleted image: %s (wid=%s or hash=%s, synced=%d/%d)"
         % (target, wid or "n/a", digest[:12] or "n/a", synced, up_synced))
     return True, {"ok": True, "deleted": name, "wid": wid,
+                  "new_index": new_index, "total": new_total,
                   "blacklisted": bool(wid), "records_removed": records_removed,
                   "synced": synced + up_synced,
                   "synced_failed": sync_failed + up_failed,
@@ -4959,7 +4995,7 @@ function directUrl(p){
    Gateway URL is tried first (same-origin, carries the App session); if it
    is rejected, fall back to the token-free LAN URL. */
 var pvEl=null,pvP='',pvStage=0,pvSeq=0,pvIdx=0,pvTotal=0,pvRot=0,pvRotAnchor=-1;
-var pvSwitchTimer=null,pvLabelCtl=null;var PV_SWITCH_MS=220;
+var pvSwitchTimer=null,pvLabelCtl=null;var PV_SWITCH_MS=220;var pvEpoch=0;
 var PV_NOREMIND='ranpix_del_noremind';
 var PV_ICO_FS='<svg viewBox="0 0 24 24"><path d="M3.75 3.75v4.5m0-4.5h4.5m-4.5 0L9 9M3.75 20.25v-4.5m0 4.5h4.5m-4.5 0L9 15M20.25 3.75h-4.5m4.5 0v4.5m0-4.5L15 9m5.25 11.25h-4.5m4.5 0v-4.5m0 4.5L15 15"/></svg>',
  PV_ICO_FSEXIT='<svg viewBox="0 0 24 24"><path d="M9 9V4.5M9 9H4.5M9 9 3.75 3.75M9 15v4.5M9 15H4.5M9 15l-5.25 5.25M15 9h4.5M15 9V4.5M15 9l5.25-5.25M15 15h4.5M15 15v4.5m0-4.5 5.25 5.25"/></svg>',
@@ -5334,7 +5370,7 @@ function pvSyncScroll(){
   t.style.height=h+'px';t.style.transform='translateY('+y+'px)';
 }
 function pvResetDel(){var b=document.getElementById('pvDel');if(b){b.disabled=false;b.innerHTML=PV_ICO_DEL;b.title='删除';}}
-function pvLoad(){
+function pvLoad(fresh){
   pvResetDel();
   var ib=document.getElementById('pvInfoBox');if(ib)ib.style.display='none';
   var img=document.getElementById('pvImg'),err=document.getElementById('pvErr');
@@ -5342,8 +5378,8 @@ function pvLoad(){
   pvSeq++;
   var seq=pvSeq;
   /* 预览按下载时间由近到远顺序浏览；复制链接始终是不带参数的随机接口 */
-  var q='order=recent&i='+pvIdx;
-  img.src=gwUrl(pvP)+'?'+q;
+  var q='order=recent&i='+pvIdx+(pvEpoch?('&g='+pvEpoch):'');
+  img.src=gwUrl(pvP)+'?'+q+(fresh?('&_='+Date.now()+'-'+seq):'');
   var n=document.getElementById('pvIdx');
   if(n){var shown=pvTotal?(pvIdx%pvTotal)+1:pvIdx+1;n.textContent=shown+'/'+(pvTotal||'?');}
   /* 左下角图片标识：采集图显示 wallhaven ID，自传图显示文件名前 6 位 */
@@ -5354,6 +5390,10 @@ function pvLoad(){
   fetch(BASE+'/_preview_label?cat='+encodeURIComponent(pvP)+'&i='+pvIdx+'&_='+Date.now()+'-'+seq,lopt)
    .then(function(r){return r.json()}).then(function(j){
      if(seq!==pvSeq)return;                       /* 快速切图时只接受最后一次 */
+     if(j&&typeof j.total==='number'&&j.total!==pvTotal){
+       pvTotal=j.total;
+       if(n)n.textContent=(pvTotal?(pvIdx%pvTotal)+1:pvIdx+1)+'/'+(pvTotal||'?');
+     }
      var el=document.getElementById('pvId');
      if(el&&j&&j.ok)el.textContent=j.label||'';
      pvSyncBadges();
@@ -5363,7 +5403,7 @@ function pvLoad(){
 }
 function pvFail(){
   var img=document.getElementById('pvImg'),err=document.getElementById('pvErr');
-  if(pvStage===0){pvStage=1;img.src=directUrl(pvP)+'?order=recent&i='+pvIdx;return;}
+  if(pvStage===0){pvStage=1;img.src=directUrl(pvP)+'?order=recent&i='+pvIdx+(pvEpoch?('&g='+pvEpoch):'');return;}
   img.style.display='none';err.style.display='block';
   err.textContent='图片加载失败。请在与 NAS 同一网络的浏览器中打开这个直连地址：'+directUrl(pvP);
 }
@@ -5396,7 +5436,7 @@ function pvAsk(title,desc,showCheck,okText,onYes,danger){
 }
 function pvShow(p,n){
   document.body.classList.add('pv-open');
-  pvP=p;pvIdx=0;pvTotal=n||0;pvRotAnchor=-1;
+  pvP=p;pvIdx=0;pvTotal=n||0;pvRotAnchor=-1;pvEpoch=0;
   if(!pvEl){
     pvEl=document.createElement('div');pvEl.id='pv';
     pvEl.innerHTML='<div class="card">'+
@@ -5578,10 +5618,14 @@ function pvDelete(){
        if(!j.ok){btn.disabled=false;btn.title='删除失败，可重试';msg('删除失败：'+(j.error||'未知错误'),'warn');return;}
        /* 只删当前这张时不展示任何多余状态，直接切下一张；
           发生跨目录联动时给一次性提示，并修正当前接口可能被连带删掉的数量。 */
-       if(pvTotal>0)pvTotal=Math.max(0,pvTotal-1-(j.synced_cat||0));
+       /* 后端按删除后的真实列表给出下一张位置与总数，不再本地猜测 */
+       if(typeof j.total==='number')pvTotal=j.total;
+       else if(pvTotal>0)pvTotal=Math.max(0,pvTotal-1-(j.synced_cat||0));
+       if(typeof j.new_index==='number')pvIdx=j.new_index;
+       pvEpoch++;   /* 世代偏移：后续「上一张」不再命中删前缓存的旧图 */
        pvRotAnchor=-1;
        if(j.synced)msg('已同步清理 '+j.synced+' 张相同图片'+(j.synced_failed?('，'+j.synced_failed+' 张失败'):''));
-       pvLoad();
+       pvLoad(true);   /* 删除这一次带时间戳，确保立刻换掉旧图 */
      }).catch(function(e){btn.disabled=false;btn.title='删除失败，可重试';msg('请求失败：'+e,'warn')});
   };
   var silent=false;try{silent=localStorage.getItem(PV_NOREMIND)==='1'}catch(e){}
@@ -6762,6 +6806,23 @@ class Handler(BaseHTTPRequestHandler):
     def log_message(self, fmt, *args):
         log("%s %s" % (self.address_string(), fmt % args))
 
+    def _is_gateway(self):
+        """网关请求走独立 Unix Socket（get_request 硬编码 'unix'）；TCP 直连是 IP。"""
+        return bool(self.client_address) and self.client_address[0] == "unix"
+
+    def _direct_denied(self, path):
+        """TCP 直连只允许图片 API 与精简健康检查；管理接口/管理页一律拒绝。"""
+        if self._is_gateway():
+            return False
+        if path == "/_health":
+            return False
+        if path in ("/", "/index.html"):
+            return True
+        name = path.lstrip("/")
+        if name and not name.startswith("_") and SAFE_NAME.match(name) and ".." not in name:
+            return False
+        return True
+
     def split_path(self):
         """Strip the fnOS gateway prefix and return (base_prefix, path)."""
         path = unquote(urlparse(self.path).path)
@@ -7433,11 +7494,13 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/_icon":
             return self.icon()
         if path == "/_health":
-            st = root_status(cfg)
-            return self.send_json({"ok": True, "app": APPNAME, "version": VERSION,
-                                  "port": cfg["port"], "image_root": cfg["image_root"],
-                                  "root_readable": st["readable"],
-                                  "gateway": GATEWAY_READY, "gateway_prefix": GATEWAY_PREFIX})
+            resp = {"ok": True, "app": APPNAME, "version": VERSION,
+                    "port": cfg["port"], "gateway": GATEWAY_READY,
+                    "gateway_prefix": GATEWAY_PREFIX}
+            if self._is_gateway():   # 已登录的网关管理端才返回路径信息
+                resp["image_root"] = cfg["image_root"]
+                resp["root_readable"] = root_status(cfg)["readable"]
+            return self.send_json(resp)
         if path == "/_apis":
             cats = categories()
             return self.send_json({
@@ -7473,7 +7536,8 @@ class Handler(BaseHTTPRequestHandler):
             except (ValueError, IndexError):
                 idx = 0
             return self.send_json({"ok": True, "label": preview_image_label(cat, idx),
-                                   "broken": preview_image_broken(cat, idx)})
+                                   "broken": preview_image_broken(cat, idx),
+                                   "total": len(preview_ordered(cat)[0])})
         if path == "/_preview_info":
             q = parse_qs(urlparse(self.path).query)
             cat = q.get("cat", [""])[0]
@@ -7649,6 +7713,9 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         try:
             base, path = self.split_path()
+            if self._direct_denied(path):
+                return self.send_json({"ok": False,
+                                       "error": "管理接口仅可通过飞牛应用入口访问"}, 403)
             self.route(path, base)
         except Exception as exc:
             log("ERROR %s: %s" % (self.path, exc))
@@ -7665,6 +7732,9 @@ class Handler(BaseHTTPRequestHandler):
             raw = ""
         form = parse_qs(raw, keep_blank_values=True)
         _, path = self.split_path()
+        if self._direct_denied(path):
+            return self.send_json({"ok": False,
+                                   "error": "管理接口仅可通过飞牛应用入口访问"}, 403)
         try:
             if path == "/_config":
                 return self.handle_config(form)
