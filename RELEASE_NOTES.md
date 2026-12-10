@@ -3,5 +3,5 @@
 ## v2.4.3
 采集下载增加字节数严格校验与断点续传重试，解决代理断流导致的图片截断；魔术师新增索引补齐，自动修复有文件无记录。
 
-`ranpix-2.4.3.fpk` · SHA256 `85fe7f986776bcf682305ec29aefe7e220b54de12c5969b6a17e3fe306965b70`
-`ranpix-2.4.3-signed.fpk`（飞牛签名，应用商店用）· SHA256 `90a6fc5c9d4e71b0b31ccd94bbc921a57aca167676bf0d65e45a9257725a55f3`
+`ranpix-2.4.3.fpk` · SHA256 `c92362cd17d53860696bf317e988978d90f6e26bd771a72a6d2315299e4d4ecb`
+`ranpix-2.4.3-signed.fpk`（飞牛签名，应用商店用）· SHA256 `427a3d805703f6fe03ec2d62ea35b35ff9cd3deaa0886a8ad4e1c145b3066f11`
