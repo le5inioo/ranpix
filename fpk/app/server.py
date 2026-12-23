@@ -42,7 +42,7 @@ from urllib.parse import parse_qs, quote, unquote, urlencode, urlparse
 
 APPNAME = "ranpix"
 APP_TITLE = "RanPix"
-VERSION = "2.4.2"
+VERSION = "2.4.4"
 DEFAULT_PORT = 18580
 GATEWAY_PREFIX = "/app/ranpix"
 SOCKET_NAME = "ranpix.sock"
@@ -695,6 +695,77 @@ def per_category_missing(cats=None, root=None):
     for name in detail:
         detail[name].sort()
     return missing, detail, scanned, moves
+
+
+def sync_file_records():
+    """补齐索引：把「目录里有采集图、但没有任何分类记录该 ID」的图登记到所在目录。
+
+    修复一致性体检的 file_no_record。典型场景：
+      * 索引文件整体丢失（被外部删除/清空）→ 按现存图片重建；
+      * 用户把图片从 A 复制到 B → B 里这张图没有记录 → 补上，避免下次采集重复下载。
+
+    必须在 sweep_missing_blacklist() 之前运行（用户定稿顺序）。跳过两类 ID：
+      * 黑名单 ID：等魔术师第二步全局清理，不必补记录；
+      * 移动候选 ID：本分类「有文件无记录」且另一分类「有记录无文件」。
+        这是 per_category_missing 判「跨目录移动」的依据——若先补了记录，
+        目标分类就变成「有文件有记录」，sweep 找不到目标，会误判成外部删除而拉黑。
+
+    Returns (ok, payload)。
+    """
+    cfg = load_config()
+    root = cfg["image_root"]
+    cats = categories()
+    blacklist = load_blacklist()
+
+    # 备份目录按体检口径排除（压缩副本本就不计数）
+    backup_abs = set()
+    for _b in backup_folders():
+        try:
+            backup_abs.add(os.path.abspath(_b))
+        except Exception:
+            pass
+
+    # 第一遍：记录集 + 现存集
+    recorded_by = {}
+    present_by = {}
+    for name in cats:
+        folder = os.path.join(root, name) if name else root
+        try:
+            with open(imageid_list_path(folder), "r", encoding="utf-8") as fh:
+                recorded_by[name] = {ln.strip().lower() for ln in fh if ln.strip()}
+        except OSError:
+            recorded_by[name] = set()
+        pset = set()
+        for p in cats[name]:
+            wid = image_wid(p)
+            if wid:
+                pset.add(wid)
+        present_by[name] = pset
+
+    # 移动候选：某分类「有记录无文件」的 ID（sweep 会据此判移动/删除，不能提前补）
+    stale = set()
+    for name in cats:
+        stale |= recorded_by[name] - present_by[name]
+
+    added = 0
+    detail = {}
+    for name in cats:
+        folder = os.path.join(root, name) if name else root
+        if os.path.abspath(folder) in backup_abs:
+            continue
+        need = (present_by[name] - recorded_by[name]) - blacklist - stale
+        if not need:
+            continue
+        n = add_downloaded_records(folder, need)
+        if n:
+            added += n
+            detail[name] = n
+    if added:
+        _cache["ts"] = 0.0
+    log("sync file records: added %d records (%s); skipped %d stale / %d blacklisted"
+        % (added, {k: v for k, v in detail.items()}, len(stale), len(blacklist)))
+    return True, {"ok": True, "records_added": added, "detail": detail,
+                  "skipped_stale": len(stale)}
 
 
 def sweep_missing_blacklist():
@@ -1509,18 +1580,12 @@ def recollect_broken_preview(category, index):
     # 2) 下载并按「写入文件名」的扩展名校验完整性
     name = os.path.basename(target)
     blob = None
-    for attempt in range(3):
-        try:
-            b = wh_request(path_url, key, timeout=120)
-            if _image_intact(b, name):
-                blob = b
-                break
-            log("recollect %s attempt %d: truncated (%d bytes)" % (wid, attempt + 1, len(b)))
-        except Exception as exc:
-            log("recollect %s attempt %d: %s" % (wid, attempt + 1, exc))
-        time.sleep(1)
+    try:
+        blob = wh_download_verified(path_url, key, name, timeout=120)
+    except Exception as exc:
+        log("recollect %s failed: %s" % (wid, exc))
     if blob is None:
-        return False, "源文件在 Wallhaven 服务器端就是损坏的，多次下载均为截断图，无法恢复，请选择删除"
+        return False, "重新采集仍为截断图（已重试 4 次），可能是源站文件损坏或代理链路不稳定，请稍后再试或选择删除"
     # 3) 原子替换 + 刷 mtime（飞牛缩略图按 mtime 失效）
     tmp = target + ".recollect.tmp"
     try:
@@ -2252,6 +2317,107 @@ def wh_request(url, api_key="", timeout=60, ctx=None):
                     rt.pop("_resp", None)
 
 
+# 采集下载：代理断流重试
+_WH_DL_RETRY_DELAYS = (2, 4, 8)   # 失败后等待 2/4/8 秒再重试（共最多 4 次尝试）
+
+
+class _TruncatedDownload(Exception):
+    """多次重试后图片仍不完整（长度不符或缺容器结束标记）。"""
+    def __init__(self, name, size, detail=""):
+        self.name, self.size, self.detail = name, size, detail
+        super().__init__("%s（%d 字节，%s）" % (name, size, detail or "不完整"))
+
+
+def wh_download_verified(url, api_key, name, timeout=90, ctx=None, note=None):
+    """下载一张图片，逐次校验 Content-Length 与容器尾标记，断流则 Range 续传。
+
+    - 响应声明 Content-Length 且实际字节更少 → 判为代理断流，不写库；
+    - 下次带 Range: bytes=N- 请求剩余部分（服务端 206 且起点匹配才拼接；
+      若服务端忽略 Range 直接回 200，则丢弃旧数据整张重下）；
+    - 等待走 ctx.wait，可被「停止任务」立即打断；
+    - 重试耗尽抛 _TruncatedDownload，交给上层按 wid 跳过。
+    """
+    headers = {"User-Agent": WH_UA, "Accept": "image/*,*/*"}
+    if api_key:
+        headers["X-API-Key"] = api_key
+    buf = bytearray()
+    last_detail = ""
+    rt = getattr(ctx, "rt", None) if ctx is not None else None
+    for attempt in range(len(_WH_DL_RETRY_DELAYS) + 1):
+        if ctx is not None and ctx.cancelled():
+            raise _FetchCancelled()
+        req_headers = dict(headers)
+        resume_from = len(buf) if buf else 0
+        if resume_from:
+            req_headers["Range"] = "bytes=%d-" % resume_from
+        req = urllib.request.Request(url, headers=req_headers)
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                if rt is not None:
+                    with _tasks_lock:
+                        rt["_resp"] = resp
+                try:
+                    status = int(getattr(resp, "status", 200) or 200)
+                    try:
+                        cl = int(resp.headers.get("Content-Length") or 0)
+                    except (TypeError, ValueError):
+                        cl = 0
+                    part = bytearray()
+                    while True:
+                        if ctx is not None and ctx.cancelled():
+                            raise _FetchCancelled()
+                        chunk = resp.read(65536)
+                        if not chunk:
+                            break
+                        part.extend(chunk)
+                    if status == 206 and resume_from:
+                        cr = resp.headers.get("Content-Range") or ""
+                        m = re.match(r"bytes\s+(\d+)-", cr)
+                        start = int(m.group(1)) if m else -1
+                        if start == resume_from:
+                            buf.extend(part)          # 续传成功：接在旧数据后
+                        else:
+                            buf = bytearray(part)     # 起点不符：整张重来
+                    else:
+                        buf = bytearray(part)         # 200：以本次为准
+                    blob = bytes(buf)
+                    # 206 的 Content-Length 只描述本段，200 的描述整张
+                    got = len(part) if (status == 206 and resume_from) else len(blob)
+                    if cl and got < cl:
+                        last_detail = "收到 %d/%d 字节（代理断流）" % (got, cl)
+                    elif not _image_intact(blob, name):
+                        last_detail = "缺容器结束标记"
+                    else:
+                        return blob
+                finally:
+                    if rt is not None:
+                        with _tasks_lock:
+                            rt.pop("_resp", None)
+        except _FetchCancelled:
+            raise
+        except (urllib.error.URLError, TimeoutError, socket.timeout,
+                http.client.IncompleteRead, OSError) as exc:
+            try:
+                last_detail = "%s: %s" % (type(exc).__name__, str(exc)[:80])
+            except Exception:
+                last_detail = type(exc).__name__
+        if attempt < len(_WH_DL_RETRY_DELAYS):
+            delay = _WH_DL_RETRY_DELAYS[attempt]
+            if note:
+                try:
+                    note("图片 %s 下载不完整（%s），%d 秒后重试（%d/%d）"
+                         % (name, last_detail, delay, attempt + 1,
+                            len(_WH_DL_RETRY_DELAYS)))
+                except Exception:
+                    pass
+            if ctx is not None:
+                if ctx.wait(delay):
+                    raise _FetchCancelled()
+            else:
+                time.sleep(delay)
+    raise _TruncatedDownload(name, len(buf), last_detail)
+
+
 def wh_search(page, cfg, ctx=None):
     params = {
         "page": page,
@@ -2297,7 +2463,8 @@ def wh_fetch_image(item, cfg, ctx=None):
     ext = os.path.splitext(name)[1].lower()
     if ext not in SUPPORTED or not SAFE_NAME.match(name):
         raise ValueError("原图文件名不合法：%s" % name)
-    return wh_request(full, cfg["api_key"], timeout=90, ctx=ctx), name, "原图"
+    return wh_download_verified(full, cfg["api_key"], name, timeout=90, ctx=ctx,
+                                note=getattr(ctx, "note", None)), name, "原图"
 
 
 def _fetch_note(text, limit=80):
@@ -2438,6 +2605,7 @@ def wh_collect(cfg, ctx=None):
 
     state_file = imageid_list_path(dest)
     seen = set()
+    truncated_wids = set()      # 本任务内多次重试仍下载不完整的 wid，后续页直接跳过
     try:
         with open(state_file, "r", encoding="utf-8") as fh:
             seen = {line.strip().lower() for line in fh if line.strip()}
@@ -2656,7 +2824,7 @@ def wh_collect(cfg, ctx=None):
                     continue
                 wid = it.get("id") or ""
                 wl = wid.strip().lower()
-                if not wl or wl in seen or wl in blacklist:
+                if not wl or wl in seen or wl in blacklist or wl in truncated_wids:
                     if wl in blacklist:
                         skipped_blacklist[0] += 1
                     skipped_this_page += 1
@@ -2721,6 +2889,14 @@ def wh_collect(cfg, ctx=None):
                     raise                      # let the outer finally finalise
                 except _FetchHalt:
                     raise
+                except _TruncatedDownload as exc:
+                    truncated_wids.add(wl)
+                    dl_fail += 1
+                    note("跳过 %s（多次重试仍不完整：%s）" % (wid, exc))
+                    if dl_fail >= G["max_dl_fail"]:
+                        trip("连续 %d 次下载失败，自动停止" % dl_fail)
+                        raise _FetchHalt()
+                    continue
                 except urllib.error.HTTPError as exc:
                     note("下载失败 %s：HTTP %s" % (wid, exc.code))
                     dl_fail += 1
@@ -4995,7 +5171,7 @@ function directUrl(p){
    Gateway URL is tried first (same-origin, carries the App session); if it
    is rejected, fall back to the token-free LAN URL. */
 var pvEl=null,pvP='',pvStage=0,pvSeq=0,pvIdx=0,pvTotal=0,pvRot=0,pvRotAnchor=-1;
-var pvSwitchTimer=null,pvLabelCtl=null;var PV_SWITCH_MS=220;var pvEpoch=0;
+var pvSwitchTimer=null,pvLabelCtl=null;var PV_SWITCH_MS=220;var pvEpoch=0,pvBusy=false;
 var PV_NOREMIND='ranpix_del_noremind';
 var PV_ICO_FS='<svg viewBox="0 0 24 24"><path d="M3.75 3.75v4.5m0-4.5h4.5m-4.5 0L9 9M3.75 20.25v-4.5m0 4.5h4.5m-4.5 0L9 15M20.25 3.75h-4.5m4.5 0v4.5m0-4.5L15 9m5.25 11.25h-4.5m4.5 0v-4.5m0 4.5L15 15"/></svg>',
  PV_ICO_FSEXIT='<svg viewBox="0 0 24 24"><path d="M9 9V4.5M9 9H4.5M9 9 3.75 3.75M9 15v4.5M9 15H4.5M9 15l-5.25 5.25M15 9h4.5M15 9V4.5M15 9l5.25-5.25M15 15h4.5M15 15v4.5m0-4.5 5.25 5.25"/></svg>',
@@ -5287,22 +5463,27 @@ function pvMoveDo(){
   if(!target){msg('请先选择目标分类','warn');return;}
   var btn=document.getElementById('pvMove');
   box.style.display='none';btn.disabled=true;
+  pvBusy=true;
+  if(pvSwitchTimer){clearTimeout(pvSwitchTimer);pvSwitchTimer=null;}
+  pvClearImg();   /* 请求发出即清旧画面，不等后端完成文件移动 */
   fetch(BASE+'/_image/move',{method:'POST',
     headers:{'Content-Type':'application/x-www-form-urlencoded'},
     body:'cat='+encodeURIComponent(pvP)+'&i='+pvIdx+'&to='+encodeURIComponent(target)})
    .then(function(r){return r.json()}).then(function(j){
+     pvBusy=false;
      btn.disabled=false;
-     if(!j.ok){msg('移动失败：'+(j.error||'未知错误'),'warn');return;}
+     if(!j.ok){msg('移动失败：'+(j.error||'未知错误'),'warn');pvLoad();return;}
      if(typeof j.total==='number')pvTotal=j.total;
      else if(pvTotal>0)pvTotal=Math.max(0,pvTotal-1);
      if(pvRotAnchor>=0){pvIdx=pvRotAnchor;pvRotAnchor=-1;}
      else if(typeof j.new_index==='number')pvIdx=j.new_index;
+     pvEpoch++;   /* 世代偏移：后续「上一张」不再命中移动前缓存的旧图 */
      /* 移动只是切到下一张：保留当前视觉旋转状态，与上一张/下一张切图行为一致。
         只有「保存方向」成功后才复位 pvRot（那时图片已物理旋转写回）。 */
      pvApplyRot();
-     pvLoad();
+     pvLoad(true);
      msg('已移动到 /'+j.to+'：'+j.moved);
-   }).catch(function(e){btn.disabled=false;msg('请求失败：'+e,'warn')});
+   }).catch(function(e){pvBusy=false;btn.disabled=false;msg('请求失败：'+e,'warn');pvLoad();});
 }
 function pvSaveRot(){
   if(!pvEl||!pvRot)return;
@@ -5332,6 +5513,8 @@ function pvSaveRot(){
 /* 换一张带全新时间戳的 URL 强制浏览器取回磁盘上刚旋转过的文件 */
 function loadImgFresh(){
   var img=document.getElementById('pvImg');if(!img)return;
+  pvClearImg();
+  pvEpoch++;
   pvStage=0;pvSeq++;var seq=pvSeq;
   img.src=gwUrl(pvP)+'?order=recent&i='+pvIdx+'&_='+Date.now()+'-'+seq;
 }
@@ -5370,11 +5553,22 @@ function pvSyncScroll(){
   t.style.height=h+'px';t.style.transform='translateY('+y+'px)';
 }
 function pvResetDel(){var b=document.getElementById('pvDel');if(b){b.disabled=false;b.innerHTML=PV_ICO_DEL;b.title='删除';}}
+function pvClearImg(){
+  var img=document.getElementById('pvImg');if(!img)return;
+  /* 换 src 时浏览器会保留上一帧直到新图解码完成；大体积图尤其明显。
+     先主动卸载旧图，删除/切图后立即消失，不会继续显示已删图片。 */
+  img.onload=null;img.onerror=null;
+  img.removeAttribute('src');
+  img.style.opacity='0';
+  img.onerror=function(){pvFail()};
+  img.onload=function(){img.style.opacity='1';pvApplyRot();pvSyncScroll()};
+}
 function pvLoad(fresh){
   pvResetDel();
   var ib=document.getElementById('pvInfoBox');if(ib)ib.style.display='none';
   var img=document.getElementById('pvImg'),err=document.getElementById('pvErr');
   pvStage=0;err.style.display='none';img.style.display='';
+  pvClearImg();
   pvSeq++;
   var seq=pvSeq;
   /* 预览按下载时间由近到远顺序浏览；复制链接始终是不带参数的随机接口 */
@@ -5412,8 +5606,8 @@ function pvScheduleLoad(){
   if(pvSwitchTimer){clearTimeout(pvSwitchTimer);pvSwitchTimer=null;}
   pvSwitchTimer=setTimeout(function(){pvSwitchTimer=null;pvLoad();},PV_SWITCH_MS);
 }
-function pvPrev(){pvIdx=Math.max(0,pvIdx-1);pvRotAnchor=-1;pvScheduleLoad();}
-function pvNext(){pvIdx++;pvRotAnchor=-1;pvScheduleLoad();}
+function pvPrev(){if(pvBusy)return;pvIdx=Math.max(0,pvIdx-1);pvRotAnchor=-1;pvScheduleLoad();}
+function pvNext(){if(pvBusy)return;pvIdx++;pvRotAnchor=-1;pvScheduleLoad();}
 /* 自定义确认框：支持「不再提醒」勾选，避免 WebView 原生 confirm 无法带选项 */
 function pvAsk(title,desc,showCheck,okText,onYes,danger){
   var box=document.getElementById('pvCfm');if(!box)return;
@@ -5611,11 +5805,15 @@ function pvDelete(){
   var btn=document.getElementById('pvDel');if(!btn||btn.disabled)return;
   var go=function(){
     btn.disabled=true;
+    pvBusy=true;
+    if(pvSwitchTimer){clearTimeout(pvSwitchTimer);pvSwitchTimer=null;}
+    pvClearImg();   /* 请求发出即清旧画面，不等后端扫描删副本 */
     fetch(BASE+'/_image/delete',{method:'POST',
       headers:{'Content-Type':'application/x-www-form-urlencoded'},
       body:'cat='+encodeURIComponent(pvP)+'&i='+pvIdx})
      .then(function(r){return r.json()}).then(function(j){
-       if(!j.ok){btn.disabled=false;btn.title='删除失败，可重试';msg('删除失败：'+(j.error||'未知错误'),'warn');return;}
+       pvBusy=false;
+       if(!j.ok){btn.disabled=false;btn.title='删除失败，可重试';msg('删除失败：'+(j.error||'未知错误'),'warn');pvLoad();return;}
        /* 只删当前这张时不展示任何多余状态，直接切下一张；
           发生跨目录联动时给一次性提示，并修正当前接口可能被连带删掉的数量。 */
        /* 后端按删除后的真实列表给出下一张位置与总数，不再本地猜测 */
@@ -5626,7 +5824,7 @@ function pvDelete(){
        pvRotAnchor=-1;
        if(j.synced)msg('已同步清理 '+j.synced+' 张相同图片'+(j.synced_failed?('，'+j.synced_failed+' 张失败'):''));
        pvLoad(true);   /* 删除这一次带时间戳，确保立刻换掉旧图 */
-     }).catch(function(e){btn.disabled=false;btn.title='删除失败，可重试';msg('请求失败：'+e,'warn')});
+     }).catch(function(e){pvBusy=false;btn.disabled=false;btn.title='删除失败，可重试';msg('请求失败：'+e,'warn');pvLoad();});
   };
   var silent=false;try{silent=localStorage.getItem(PV_NOREMIND)==='1'}catch(e){}
   if(silent){go();return;}
@@ -5650,7 +5848,7 @@ function pvBadRecollect(){
      if(!j.ok){pvAsk('重新采集失败',j.error||'未知错误',false,'知道了',null,true);return;}
      msg('已重新采集 '+j.name+'（'+Math.round(j.size/1024)+' KB）');
      pvIdx=j.new_index||0;pvTotal=j.total||pvTotal;
-     pvRotAnchor=-1;pvLoad();
+     pvEpoch++;pvRotAnchor=-1;pvLoad(true);
    }).catch(function(e){
      if(btn){btn.disabled=false;btn.innerHTML='<span class="bt-full">立即重新采集</span><span class="bt-mini">立即重采</span>';}
      pvAsk('重新采集失败',String(e),false,'知道了',null,true);
@@ -5664,7 +5862,7 @@ function pvBadDelete(){
    .then(function(r){return r.json()}).then(function(j){
      if(!j.ok){pvAsk('删除失败',j.error||'未知错误',false,'知道了',null,true);return;}
      if(pvTotal>0)pvTotal=Math.max(0,pvTotal-1);
-     pvIdx=j.new_index||0;pvRotAnchor=-1;pvLoad();
+     pvIdx=j.new_index||0;pvEpoch++;pvRotAnchor=-1;pvLoad(true);
    }).catch(function(e){pvAsk('删除失败',String(e),false,'知道了',null,true)});
 }
 /* 深度扫描后台进度：每 2 秒轮询，直到拿到结果或超时兜底 */
@@ -5696,9 +5894,9 @@ function pvMagic(){
   var tip=CLEANUP_UPLOADS
     ? '采集图会加入黑名单；自传图按内容指纹记录墓碑。副本会一起删除。'
     : '加入全局黑名单，其他副本也会一起删除。自传图只删当前这一张。';
-  var normalDesc='① 补录全局黑名单并清理失效下载记录；\\n② 全局清理已进黑名单的图片；\\n③ '
+  var normalDesc='① 补齐缺失的图片索引（有图无记录）；\\n② 补录全局黑名单并清理失效下载记录；\\n③ 全局清理已进黑名单的图片；\\n④ '
     +(DEEP_SCAN_ENABLED?'深度检测并清理损坏图片（逐张解码，后台执行）':'按容器尾标记清理损坏的图片和下载记录')
-    +(CLEANUP_UPLOADS?'；\\n④ 按内容指纹清理删除过的自传图副本。':'。\\n自传图不会被删除。');
+    +(CLEANUP_UPLOADS?'；\\n⑤ 按内容指纹清理删除过的自传图副本。':'。\\n自传图不会被删除。');
   var run=function(){
     var old=btn.title||'魔术师';btn.disabled=true;btn.title='处理中…';
     fetch(BASE+'/_image/magician',{method:'POST',
@@ -5709,9 +5907,9 @@ function pvMagic(){
        if(!j.ok){pvAsk('魔术师失败',j.error||'未知错误',false,'知道了',null);return;}
        if(j.deep_pending){
          pvAsk('魔术师 · 深度扫描已启动',
-           '前两步已完成。坏图检测正在后台逐张进行，可继续使用页面，完成后会提示结果。',
+           '索引补齐、补拉黑、全局清理已完成。坏图检测正在后台逐张进行，可继续使用页面，完成后会提示结果。',
            false,'知道了',function(){rpDeepPoll(function(s){
-             pvAsk('魔术师完成（深度扫描）',rpDeepText(j,s),false,'知道了',function(){pvLoad()});
+             pvAsk('魔术师完成（深度扫描）',rpDeepText(j,s),false,'知道了',function(){pvEpoch++;pvLoad(true)});
            })});
          return;
        }
@@ -5721,8 +5919,8 @@ function pvMagic(){
        /* 当前接口图片被删后重新取总数、回到第一张，避免数字错位 */
        pvTotal=j.remaining;pvIdx=0;
        pvAsk('魔术师完成',
-         '补拉黑：新拉黑 '+j.added+' 个 ID（黑名单共 '+j.total+' 个）；\\n全局清理：共删除 '+j.removed+' 张（采集图 '+j.collected_removed+' / 自传图 '+j.upload_removed+'；当前接口 '+j.in_category+' 张，备份目录 '+j.in_backup+' 张）；\\n坏图清理：删除 '+(j.bad_removed||0)+' 张、清记录 '+(j.bad_records||0)+' 条；\\n同步清理失效下载记录 '+j.records_removed+' 条。',
-         false,'知道了',function(){pvLoad()});
+         '补齐索引：新增 '+(j.records_added||0)+' 条记录；\\n补拉黑：新拉黑 '+j.added+' 个 ID（黑名单共 '+j.total+' 个）；\\n全局清理：共删除 '+j.removed+' 张（采集图 '+j.collected_removed+' / 自传图 '+j.upload_removed+'；当前接口 '+j.in_category+' 张，备份目录 '+j.in_backup+' 张）；\\n坏图清理：删除 '+(j.bad_removed||0)+' 张、清记录 '+(j.bad_records||0)+' 条；\\n同步清理失效下载记录 '+j.records_removed+' 条。',
+         false,'知道了',function(){pvEpoch++;pvLoad(true)});
      }).catch(function(e){btn.disabled=false;btn.title=old;pvAsk('魔术师失败',String(e),false,'知道了',null)});
   };
   var ask=function(est,deepEst){
@@ -6633,7 +6831,7 @@ poll();
        if(!j.ok){mfAsk('魔术师失败',j.error||'未知错误','知道了',null);return;}
        if(j.deep_pending){
          mfAsk('魔术师 · 深度扫描已启动',
-           '前两步已完成。坏图检测正在后台逐张进行，可继续使用页面，完成后会提示结果。',
+           '索引补齐、补拉黑、全局清理已完成。坏图检测正在后台逐张进行，可继续使用页面，完成后会提示结果。',
            '知道了',function(){rpDeepPoll(function(s){
              mfAsk('魔术师完成（深度扫描）',rpDeepText(j,s),'知道了',function(){location.reload()});
            })});
@@ -6643,7 +6841,7 @@ poll();
          mfAsk('魔术师','已有深度扫描在后台运行，请等它结束后再试。','知道了',null);return;
        }
        mfAsk('魔术师完成',
-         '补拉黑：新拉黑 '+j.added+' 个 ID（黑名单共 '+j.total+' 个）；\\n全局清理：共删除 '+j.removed+' 张（采集图 '+j.collected_removed+' / 自传图 '+j.upload_removed+'；备份目录 '+j.in_backup+' 张）；\\n坏图清理：删除 '+(j.bad_removed||0)+' 张、清记录 '+(j.bad_records||0)+' 条；\\n同步清理失效下载记录 '+j.records_removed+' 条。',
+         '补齐索引：新增 '+(j.records_added||0)+' 条记录；\\n补拉黑：新拉黑 '+j.added+' 个 ID（黑名单共 '+j.total+' 个）；\\n全局清理：共删除 '+j.removed+' 张（采集图 '+j.collected_removed+' / 自传图 '+j.upload_removed+'；备份目录 '+j.in_backup+' 张）；\\n坏图清理：删除 '+(j.bad_removed||0)+' 张、清记录 '+(j.bad_records||0)+' 条；\\n同步清理失效下载记录 '+j.records_removed+' 条。',
          '知道了',function(){location.reload()});
      }).catch(function(e){fab.disabled=false;fab.title=old;mfAsk('魔术师失败',String(e),'知道了',null)});
   }
@@ -6651,9 +6849,9 @@ poll();
     var tip=CLEANUP_UPLOADS
       ? '采集图会加入黑名单；自传图按内容指纹记录墓碑，副本会一起删除。'
       : '加入全局黑名单，所有副本都会一起删除。自传图不受影响。';
-    var normalDesc='① 补录全局黑名单并清理失效下载记录；\\n② 全局清理已进黑名单的图片；\\n③ '
+    var normalDesc='① 补齐缺失的图片索引（有图无记录）；\\n② 补录全局黑名单并清理失效下载记录；\\n③ 全局清理已进黑名单的图片；\\n④ '
       +(DEEP_SCAN_ENABLED?'深度检测并清理损坏图片（逐张解码，后台执行）':'按容器尾标记清理损坏的图片和下载记录')
-      +(CLEANUP_UPLOADS?'；\\n④ 按内容指纹清理删除过的自传图副本。':'');
+      +(CLEANUP_UPLOADS?'；\\n⑤ 按内容指纹清理删除过的自传图副本。':'');
     var ask=function(est,deepEst){
       if(DEEP_SCAN_ENABLED)normalDesc+='\\n预估全库深度扫描约 '+deepEst+' 秒，后台执行，可中途离开页面。';
       if(est>=50)mfAsk('大批量清理 · 请确认',
@@ -7381,9 +7579,16 @@ class Handler(BaseHTTPRequestHandler):
             return self.send_json(
                 {"ok": False, "error": "有采集/压缩任务正在运行，请等任务结束后再执行魔术师"},
                 409)
+        # 顺序定稿：先补齐索引（file_no_record），再跑 sweep。
+        # 补齐函数已跳过移动候选，故不会干扰 sweep 的移动/删除判定。
+        ok0, synced = sync_file_records()
+        if not ok0:
+            return self.send_json({"ok": False, "error": synced}, 400)
         ok, payload = sweep_missing_blacklist()
         if not ok:
             return self.send_json({"ok": False, "error": payload}, 400)
+        payload["records_added"] = synced.get("records_added", 0)
+        payload["sync_detail"] = synced.get("detail", {})
         sweep_records = payload.get("records_removed", 0)
         # 第二步：全局删除所有分类和备份目录里 ID 已进黑名单的采集图
         ok2, purged = purge_blacklisted_everywhere(cat)

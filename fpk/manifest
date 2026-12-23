@@ -1,6 +1,6 @@
 appname               = ranpix
-version               = 2.4.3
-changelog             = 采集下载增加字节数严格校验与断点续传重试，解决代理断流导致的图片截断；魔术师新增索引补齐，自动修复有文件无记录。
+version               = 2.4.4
+changelog             = 修复预览中删除、移动大体积图片后旧图残留与翻页复现的问题。
 display_name          = RanPix
 desc                  = 轻量随机图片 API · 每个子文件夹即一个独立接口 · 支持随机图/顺序图/多文件夹聚合、Wallhaven 定时采集、图片压缩、预览旋转与坏图治理
 platform              = x86

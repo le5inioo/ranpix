@@ -50,7 +50,7 @@ if new_port:
     if p != old_port:
         s = socket.socket()
         try:
-            s.bind(("0.0.0.0", p))
+            s.bind(("127.0.0.1", p))
         except OSError as exc:
             print("ERR:port %s busy: %s" % (p, exc), file=sys.stderr)
             print(old_port)

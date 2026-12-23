@@ -77,16 +77,29 @@ case "$1" in
       nohup "$PY" "$SRC" >> "$LOGFILE" 2>&1 < /dev/null &
     fi
     echo $! > "$PIDFILE"
+    # Health probe targets: the service binds a LAN IP (not 127.0.0.1) since 2.4.1,
+    # so probing loopback alone always fails on autostart. Try loopback, every
+    # local IPv4, then the gateway unix socket; any 200 means ready.
+    probe_targets() {
+      echo "127.0.0.1"
+      hostname -I 2>/dev/null | tr ' ' '\n' | grep -E '^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$' || true
+    }
+    health_ok() {
+      command -v curl >/dev/null 2>&1 || return 0
+      for h in $(probe_targets); do
+        curl -fsS --max-time 2 "http://$h:$PORT/_health" >/dev/null 2>&1 && return 0
+      done
+      # Fallback: gateway unix socket next to server.py
+      [ -n "$SRC" ] || return 1
+      SOCK="$(dirname "$SRC")/ranpix.sock"
+      [ -S "$SOCK" ] && curl -fsS --max-time 2 --unix-socket "$SOCK" \
+        "http://localhost/_health" >/dev/null 2>&1 && return 0
+      return 1
+    }
     i=0
     while [ "$i" -lt 20 ]; do
       pid_alive || fail "进程启动后立即退出，请查看 $LOGFILE"
-      if command -v curl >/dev/null 2>&1; then
-        if curl -fsS --max-time 2 "http://127.0.0.1:$PORT/_health" >/dev/null 2>&1; then
-          exit 0
-        fi
-      else
-        pid_alive && exit 0
-      fi
+      health_ok && exit 0
       sleep 0.3
       i=$((i + 1))
     done
